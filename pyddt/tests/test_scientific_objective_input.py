@@ -6,7 +6,6 @@ Set ``DVMDOSTEM_OBJECTIVE_PLOTS_DIR`` to write diagnostic plots without
 changing the pass/fail behavior.
 """
 
-import csv
 import json
 import os
 import pathlib
@@ -22,6 +21,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
+from pyddt.util import outspec
 import pyddt.util.runmask
 import pyddt.util.setup_working_directory as swd
 from pyddt.util.test_data import ensure_bundle
@@ -32,6 +32,7 @@ BUNDLE_LOCK = REPO_ROOT / "testing-data" / "bundle-lock.json"
 PIXEL_X = 1
 PIXEL_Y = 1
 BASELINE_YEARS = 30
+PLOT_YEARS = 5
 
 
 class ObjectiveMismatch(AssertionError):
@@ -66,14 +67,11 @@ def _historic_climate_file(input_directory):
 def _configure_daily_driving_tair(run_directory):
   """Enable only daily DRIVINGTAIR in the copied output specification."""
   output_spec = run_directory / "config" / "output_spec.csv"
-  with output_spec.open(newline="", encoding="utf-8") as handle:
-    rows = list(csv.DictReader(handle))
+  rows = outspec.csv_file_to_data_dict_list(output_spec)
+  outspec.all_vars_off(rows)
 
   found = False
   for row in rows:
-    for key in ("Yearly", "Monthly", "Daily", "PFT", "Compartments", "Layers"):
-      if row[key] not in ("invalid", "forced"):
-        row[key] = ""
     if row["Name"] == "DRIVINGTAIR":
       row["Daily"] = "d"
       found = True
@@ -81,10 +79,7 @@ def _configure_daily_driving_tair(run_directory):
   if not found:
     raise AssertionError("DRIVINGTAIR is missing from the output specification")
 
-  with output_spec.open("w", newline="", encoding="utf-8") as handle:
-    writer = csv.DictWriter(handle, fieldnames=rows[0].keys())
-    writer.writeheader()
-    writer.writerows(rows)
+  outspec.write_data_to_csv(rows, output_spec)
 
 
 def _setup_run(tmp_path, bundle_input_directory):
@@ -146,27 +141,110 @@ def _run_equilibrium(run_directory):
 
 
 def _write_diagnostic_plot(input_values, actual_values, expected_values, path):
-  figure, axes = plt.subplots(2, 1, figsize=(12, 8), constrained_layout=True)
-  axes[0].plot(input_values, color="0.6", label="Input monthly tair")
-  axes[0].plot(
-      np.arange(input_values.size),
-      np.tile(input_values.reshape(-1, 12).mean(axis=0), BASELINE_YEARS),
-      color="tab:blue",
-      label="30-year monthly climatology",
+  monthly_values = input_values.reshape(-1, 12)
+  monthly_climatology = monthly_values.mean(axis=0)
+  repeated_climatology = np.tile(monthly_climatology, monthly_values.shape[0])
+  output_days = np.arange(actual_values.size)
+
+  figure, axes = plt.subplots(
+      4,
+      1,
+      figsize=(13, 13),
+      constrained_layout=True,
+      gridspec_kw={"height_ratios": [1, 1, 2, 1]},
   )
-  axes[0].set_ylabel("Temperature (degree C)")
+  figure.suptitle(
+      "Pixel (x={}, y={}): input tair vs equilibrium DRIVINGTAIR".format(
+          PIXEL_X, PIXEL_Y
+      )
+  )
+
+  axes[0].plot(
+      input_values,
+      color="0.7",
+      label="Input tair (first 30 years)",
+  )
+  axes[0].plot(
+      repeated_climatology,
+      color="tab:blue",
+      linewidth=1.0,
+      label="30-year monthly climatology (repeated)",
+  )
+  axes[0].set(
+      title="Monthly input and repeated first-30-year climatology",
+      xlabel="Input month index",
+      ylabel="Temperature (degree C)",
+  )
   axes[0].legend()
 
-  axes[1].plot(actual_values, color="tab:orange", label="DRIVINGTAIR")
+  month_numbers = np.arange(12)
+  for year_values in monthly_values:
+    axes[1].plot(
+        month_numbers,
+        year_values,
+        color="0.7",
+        linewidth=0.8,
+        alpha=0.7,
+    )
   axes[1].plot(
+      month_numbers,
+      monthly_climatology,
+      "o-",
+      color="tab:blue",
+      markersize=3,
+      label="30-year monthly climatology",
+  )
+  axes[1].set(
+      title="Input tair by month of year",
+      xlabel="Month",
+      ylabel="Temperature (degree C)",
+      xticks=month_numbers,
+      xticklabels=[
+          "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+      ],
+  )
+  axes[1].legend()
+
+  axes[2].plot(
+      output_days,
+      actual_values,
+      color="tab:orange",
+      linewidth=1.5,
+      label="DRIVINGTAIR",
+  )
+  axes[2].plot(
+      output_days,
       expected_values,
       color="tab:green",
+      linewidth=0.8,
       linestyle="--",
       label="Independent daily interpolation",
   )
-  axes[1].set_xlabel("Output day")
-  axes[1].set_ylabel("Temperature (degree C)")
-  axes[1].legend()
+  axes[2].set(
+      title="Daily equilibrium output compared with monthly climatology",
+      xlabel="Output day index",
+      ylabel="Temperature (degree C)",
+  )
+  axes[2].set_xlim(0, 365 * PLOT_YEARS)
+  axes[2].legend()
+
+  difference = actual_values - expected_values
+  axes[3].plot(
+      output_days,
+      difference,
+      color="tab:red",
+      linewidth=0.8,
+      label="DRIVINGTAIR - expected",
+  )
+  axes[3].axhline(0.0, color="black", linewidth=0.7)
+  axes[3].set(
+      title="Output minus expected daily series",
+      xlabel="Output day index",
+      ylabel="Difference (degree C)",
+  )
+  axes[3].set_xlim(0, 365 * PLOT_YEARS)
+  axes[3].legend()
   figure.savefig(path)
   plt.close(figure)
 

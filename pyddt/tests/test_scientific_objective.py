@@ -1,3 +1,14 @@
+"""Unit tests for the Scientific-objective expectation evaluator.
+
+This module uses small synthetic NetCDF files to test the Python evaluator,
+manifest handling, comparison rules, and report serialization. It does not
+run the ``dvmdostem`` executable and does not validate model climate inputs.
+
+For an actual bundle-backed model execution scientific objective test see 
+``test_scientific_objective_input.py``.
+
+"""
+
 from pathlib import Path
 
 import netCDF4 as nc
