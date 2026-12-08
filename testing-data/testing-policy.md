@@ -36,6 +36,12 @@ Quarantine is an explicit exception, not an automatic retry. Each entry in the
 Expired quarantine entries fail the Mechanical policy test. An empty array is
 the preferred state.
 
+Quarantined Scientific-objective tests should still execute. A quarantine
+should suppress only the known scientific mismatch; setup failures, missing
+outputs, bundle failures, and executable failures must remain ordinary test
+failures. Remove the quarantine when the underlying model behavior is fixed and
+the objective is ready to become blocking.
+
 ## Pull-request permissions and scientific records
 
 Pull-request test workflows use read-only repository and package permissions.

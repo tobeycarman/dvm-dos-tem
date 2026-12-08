@@ -83,6 +83,15 @@
       "size": "fast"
     },
     {
+      "id": "equilibrium-driving-tair-objective",
+      "kind": "pytest",
+      "path": "pyddt/tests/test_scientific_objective_input.py",
+      "suites": ["objective"],
+      "category": "scientific-objective",
+      "scope": "workflow",
+      "size": "slow"
+    },
+    {
       "id": "python-setup-working-directory",
       "kind": "pytest",
       "path": "pyddt/tests/test_setup_working_directory.py",
