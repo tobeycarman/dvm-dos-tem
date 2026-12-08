@@ -1,6 +1,7 @@
 """Scientific-objective coverage for model's climate data ingestion.
 
-The tests compare daily output variables such as  ``DRIVINGTAIR`` with
+The tests compare daily output variables such as ``DRIVINGTAIR`` and
+``DRIVINGNIRR`` with
 independently resampled input climate for equilibrium, spinup, transient and
 scenario stages, and verifes the following:
  - equlibrium should use a monthly climatology that is built from the first N
@@ -29,6 +30,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from cfunits import Units
 
 from pyddt.util import outspec
 import pyddt.util.runmask
@@ -47,6 +49,19 @@ PLOT_YEARS = 8
 TRANSIENT_YEARS = 8
 # Number of scenario years executed and compared by the objective test.
 SCENARIO_YEARS = 8
+
+CLIMATE_VARIABLES = {
+    "tair": {
+        "output": "DRIVINGTAIR",
+        "units": "degree_C",
+        "label": "Temperature",
+    },
+    "nirr": {
+        "output": "DRIVINGNIRR",
+        "units": "W/m2",
+        "label": "Near-infrared radiation",
+    },
+}
 
 
 class ObjectiveMismatch(AssertionError):
@@ -126,26 +141,29 @@ def _historic_climate_file(input_directory):
   return matches[0]
 
 
-def _configure_daily_driving_tair(run_directory):
-  """Enable only daily DRIVINGTAIR in the copied output specification."""
+def _configure_daily_driving_variable(run_directory, output_variable):
+  """Enable only one daily driving variable in the copied output specification."""
   output_spec = run_directory / "config" / "output_spec.csv"
   rows = outspec.csv_file_to_data_dict_list(output_spec)
   outspec.all_vars_off(rows)
 
   found = False
   for row in rows:
-    if row["Name"] == "DRIVINGTAIR":
+    if row["Name"] == output_variable:
       row["Daily"] = "d"
       found = True
 
   if not found:
-    raise AssertionError("DRIVINGTAIR is missing from the output specification")
+    raise AssertionError(
+        "{} is missing from the output specification".format(output_variable)
+    )
 
   outspec.write_data_to_csv(rows, output_spec)
 
 
-def _setup_run(tmp_path, bundle_input_directory):
-  run_directory = tmp_path / "equilibrium-driving-tair"
+def _setup_run(tmp_path, bundle_input_directory, climate_variable="tair"):
+  variable = CLIMATE_VARIABLES[climate_variable]
+  run_directory = tmp_path / "equilibrium-{}".format(climate_variable)
   swd.cmdline_run(
       swd.cmdline_parse([
           "--force",
@@ -163,7 +181,7 @@ def _setup_run(tmp_path, bundle_input_directory):
           str(run_directory / "run-mask.nc"),
       ])
   )
-  _configure_daily_driving_tair(run_directory)
+  _configure_daily_driving_variable(run_directory, variable["output"])
   return run_directory
 
 
@@ -185,7 +203,7 @@ def _run_stage(
           "-f",
           str(config_file),
           "-l",
-          "monitor",
+          "disabled",
       ] + arguments,
       cwd=str(run_directory),
       text=True,
@@ -195,16 +213,18 @@ def _run_stage(
   return pathlib.Path(output_directory)
 
 
-def _run_equilibrium(run_directory):
+def _run_equilibrium(run_directory, climate_variable="tair"):
+  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
   return _run_stage(
       run_directory,
       run_directory / "output",
       ["-p", "20", "-e", "100", "-s", "0", "-t", "0", "-n", "0"],
       "output_nc_eq",
-  ) / "DRIVINGTAIR_daily_eq.nc"
+  ) / "{}_daily_eq.nc".format(output_variable)
 
 
-def _run_spinup(run_directory):
+def _run_spinup(run_directory, climate_variable="tair"):
+  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
   equilibrium_output = _run_stage(
       run_directory,
       run_directory / "spinup-equilibrium",
@@ -217,10 +237,11 @@ def _run_spinup(run_directory):
       ["-p", "0", "-e", "0", "-s", "70", "-t", "0", "-n", "0"],
       "output_nc_sp",
       restart_from=equilibrium_output / "restart-eq.nc",
-  ) / "DRIVINGTAIR_daily_sp.nc"
+  ) / "{}_daily_sp.nc".format(output_variable)
 
 
-def _run_transient(run_directory):
+def _run_transient(run_directory, climate_variable="tair"):
+  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
   equilibrium_output = _run_stage(
       run_directory,
       run_directory / "transient-equilibrium",
@@ -241,10 +262,11 @@ def _run_transient(run_directory):
        "-n", "0"],
       "output_nc_tr",
       restart_from=spinup_output / "restart-sp.nc",
-  ) / "DRIVINGTAIR_daily_tr.nc"
+  ) / "{}_daily_tr.nc".format(output_variable)
 
 
-def _run_scenario(run_directory):
+def _run_scenario(run_directory, climate_variable="tair"):
+  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
   equilibrium_output = _run_stage(
       run_directory,
       run_directory / "scenario-equilibrium",
@@ -272,7 +294,7 @@ def _run_scenario(run_directory):
        "-n", str(SCENARIO_YEARS)],
       "output_nc_sc",
       restart_from=transient_output / "restart-tr.nc",
-  ) / "DRIVINGTAIR_daily_sc.nc"
+  ) / "{}_daily_sc.nc".format(output_variable)
 
 
 def _projected_climate_file(run_directory):
@@ -287,6 +309,44 @@ def _projected_climate_file(run_directory):
   return input_file
 
 
+def _assert_unit_equivalence(actual_units, expected_units, variable_name):
+  """Require two unit strings to be physically equivalent via UDUNITS."""
+  try:
+    equivalent = Units(actual_units).equivalent(Units(expected_units))
+  except (TypeError, ValueError) as exc:
+    raise AssertionError(
+        "Could not parse units for {}: {!r} and {!r}".format(
+            variable_name, actual_units, expected_units
+        )
+    ) from exc
+
+  assert equivalent, "{} uses units {!r}, expected equivalent to {!r}".format(
+      variable_name, actual_units, expected_units
+  )
+
+
+def _assert_units(dataset, variable_name, expected_units):
+  """Require a variable's metadata to use the expected physical units."""
+  actual_units = dataset[variable_name].attrs.get("units")
+  assert actual_units is not None, "{} has no units attribute".format(
+      variable_name
+  )
+  _assert_unit_equivalence(
+      actual_units, expected_units, variable_name
+  )
+
+
+def _assert_output_units(dataset, variable_name, expected_units):
+  """Require a NetCDF output variable to use the expected physical units."""
+  actual_units = getattr(dataset.variables[variable_name], "units", None)
+  assert actual_units is not None, "{} has no units attribute".format(
+      variable_name
+  )
+  _assert_unit_equivalence(
+      actual_units, expected_units, variable_name
+  )
+
+
 def _write_diagnostic_plot(
     input_values,
     actual_values,
@@ -297,7 +357,12 @@ def _write_diagnostic_plot(
     cycle_boundary_years=None,
     use_climatology=True,
     show_monthly_markers=False,
+    climate_variable="tair",
 ):
+  variable = CLIMATE_VARIABLES[climate_variable]
+  output_variable = variable["output"]
+  units = variable["units"]
+  label = variable["label"]
   monthly_values = input_values.reshape(-1, 12)
   output_days = np.arange(actual_values.size)
   if use_climatology:
@@ -314,15 +379,15 @@ def _write_diagnostic_plot(
       gridspec_kw={"height_ratios": [1, 1, 2, 1]},
   )
   figure.suptitle(
-      "Pixel (x={}, y={}): input tair vs {} DRIVINGTAIR".format(
-          PIXEL_X, PIXEL_Y, stage
+      "Pixel (x={}, y={}): input {} vs {} {}".format(
+          PIXEL_X, PIXEL_Y, climate_variable, stage, output_variable
       )
   )
 
   axes[0].plot(
       input_values,
       color="0.7",
-      label="Input tair (first 30 years)",
+      label="Input {} (first 30 years)".format(climate_variable),
   )
   if use_climatology:
     axes[0].plot(
@@ -335,10 +400,10 @@ def _write_diagnostic_plot(
       title=(
           "Monthly input and repeated first-30-year climatology"
           if use_climatology
-          else "Monthly input used for spinup recycling"
+          else "Monthly input used for {} recycling".format(stage)
       ),
       xlabel="Input month index",
-      ylabel="Temperature (degree C)",
+      ylabel="{} ({})".format(label, units),
   )
   axes[0].legend()
 
@@ -362,12 +427,14 @@ def _write_diagnostic_plot(
     )
   axes[1].set(
       title=(
-          "Input tair by month of year"
+          "Input {} by month of year".format(climate_variable)
           if use_climatology
-          else "Input tair by month and year (no climatology)"
+          else "Input {} by month and year (no climatology)".format(
+              climate_variable
+          )
       ),
       xlabel="Month",
-      ylabel="Temperature (degree C)",
+      ylabel="{} ({})".format(label, units),
       xticks=month_numbers,
       xticklabels=[
           "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -381,7 +448,7 @@ def _write_diagnostic_plot(
       actual_values,
       color="tab:orange",
       linewidth=1.5,
-      label="DRIVINGTAIR",
+      label=output_variable,
   )
   axes[2].plot(
       output_days,
@@ -389,7 +456,7 @@ def _write_diagnostic_plot(
       color="tab:green",
       linewidth=0.8,
       linestyle="--",
-      label="Independent daily interpolation",
+      label="Independent daily interpolation ({})".format(climate_variable),
   )
   if show_monthly_markers:
     month_lengths = np.array(
@@ -406,14 +473,14 @@ def _write_diagnostic_plot(
         "o",
         color="black",
         markersize=3,
-        label="Original monthly tair",
+        label="Original monthly {}".format(climate_variable),
     )
   axes[2].set(
       title="Daily {} output compared with input-derived expectation".format(
-          stage
+          "{} {}".format(stage, output_variable)
       ),
       xlabel="Output day index",
-      ylabel="Temperature (degree C)",
+      ylabel="{} ({})".format(label, units),
   )
   axes[2].set_xlim(0, 365 * plot_years)
   axes[2].legend()
@@ -424,13 +491,13 @@ def _write_diagnostic_plot(
       difference,
       color="tab:red",
       linewidth=0.8,
-      label="DRIVINGTAIR - expected",
+      label="{} - expected".format(output_variable),
   )
   axes[3].axhline(0.0, color="black", linewidth=0.7)
   axes[3].set(
       title="Output minus expected daily series",
       xlabel="Output day index",
-      ylabel="Difference (degree C)",
+      ylabel="Difference ({})".format(units),
   )
   axes[3].set_xlim(0, 365 * plot_years)
   axes[3].legend()
@@ -463,24 +530,34 @@ def bundle_input_directory():
     raises=ObjectiveMismatch,
     reason="Known Climate::monthly2daily interpolation defect",
 )
-def test_equilibrium_driving_tair_matches_monthly_input(
-    bundle_input_directory, tmp_path
+@pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
+def test_equilibrium_driving_variable_matches_monthly_input(
+    bundle_input_directory, tmp_path, climate_variable
 ):
-  """Equilibrium daily air temperature follows the 30-year input climatology."""
+  """Equilibrium daily driving data follows the 30-year input climatology."""
+  variable = CLIMATE_VARIABLES[climate_variable]
   input_file = _historic_climate_file(bundle_input_directory)
   with xr.open_dataset(input_file) as dataset:
-    input_values = dataset["tair"].isel(x=PIXEL_X, y=PIXEL_Y).values
+    _assert_units(dataset, climate_variable, variable["units"])
+    input_values = dataset[climate_variable].isel(
+        x=PIXEL_X, y=PIXEL_Y
+    ).values
 
   expected_monthly = input_values[: BASELINE_YEARS * 12].reshape(
       BASELINE_YEARS, 12
   ).mean(axis=0)
   expected_daily = _monthly_to_daily(expected_monthly)
-  output_file = _run_equilibrium(_setup_run(tmp_path, bundle_input_directory))
+  output_file = _run_equilibrium(
+      _setup_run(tmp_path, bundle_input_directory, climate_variable),
+      climate_variable,
+  )
 
   assert output_file.exists()
   with nc.Dataset(output_file) as dataset:
+    output_variable = variable["output"]
+    _assert_output_units(dataset, output_variable, variable["units"])
     actual_values = np.asarray(
-        dataset.variables["DRIVINGTAIR"][:, PIXEL_Y, PIXEL_X]
+        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
     )
 
   expected_values = np.resize(expected_daily, actual_values.size)
@@ -492,14 +569,19 @@ def test_equilibrium_driving_tair_matches_monthly_input(
         input_values[: BASELINE_YEARS * 12],
         actual_values,
         expected_values,
-        plot_path / "equilibrium-driving-tair.png",
+        plot_path / "equilibrium-driving-{}.png".format(climate_variable),
+        climate_variable=climate_variable,
     )
 
   if not np.allclose(actual_values, expected_values, rtol=1e-6, atol=1e-6):
     difference = np.abs(actual_values - expected_values)
     raise ObjectiveMismatch(
-        "DRIVINGTAIR differs from the independently resampled input; "
-        "maximum absolute difference is {:.6g}".format(np.nanmax(difference))
+        "{} differs from the independently resampled input; ".format(
+            variable["output"]
+        )
+        + "maximum absolute difference is {:.6g}".format(
+            np.nanmax(difference)
+        )
     )
 
 
@@ -508,24 +590,34 @@ def test_equilibrium_driving_tair_matches_monthly_input(
     raises=ObjectiveMismatch,
     reason="Known Climate::monthly2daily interpolation defect",
 )
-def test_spinup_driving_tair_recycles_first_30_input_years(
-    bundle_input_directory, tmp_path
+@pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
+def test_spinup_driving_variable_recycles_first_30_input_years(
+    bundle_input_directory, tmp_path, climate_variable
 ):
   """Spinup repeats the first 30 input climate years."""
+  variable = CLIMATE_VARIABLES[climate_variable]
   input_file = _historic_climate_file(bundle_input_directory)
   with xr.open_dataset(input_file) as dataset:
-    input_values = dataset["tair"].isel(x=PIXEL_X, y=PIXEL_Y).values
+    _assert_units(dataset, climate_variable, variable["units"])
+    input_values = dataset[climate_variable].isel(
+        x=PIXEL_X, y=PIXEL_Y
+    ).values
 
   first_30_years = input_values[: BASELINE_YEARS * 12]
   expected_values = _monthly_years_to_daily(
       input_values[: (BASELINE_YEARS + 1) * 12]
   )
-  output_file = _run_spinup(_setup_run(tmp_path, bundle_input_directory))
+  output_file = _run_spinup(
+      _setup_run(tmp_path, bundle_input_directory, climate_variable),
+      climate_variable,
+  )
 
   assert output_file.exists()
   with nc.Dataset(output_file) as dataset:
+    output_variable = variable["output"]
+    _assert_output_units(dataset, output_variable, variable["units"])
     actual_values = np.asarray(
-        dataset.variables["DRIVINGTAIR"][:, PIXEL_Y, PIXEL_X]
+        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
     )
 
   cycle_days = BASELINE_YEARS * 365
@@ -546,28 +638,32 @@ def test_spinup_driving_tair_recycles_first_30_input_years(
         first_30_years,
         actual_values,
         expected_output,
-        plot_path / "spinup-driving-tair.png",
+        plot_path / "spinup-driving-{}.png".format(climate_variable),
         stage="spinup",
         plot_years=BASELINE_YEARS * 2,
         cycle_boundary_years=BASELINE_YEARS,
         use_climatology=False,
+        climate_variable=climate_variable,
     )
     _write_diagnostic_plot(
         first_30_years,
         actual_values,
         expected_output,
-        plot_path / "spinup-driving-tair-zoom.png",
+        plot_path / "spinup-driving-{}-zoom.png".format(climate_variable),
         stage="spinup",
         plot_years=PLOT_YEARS,
         use_climatology=False,
         show_monthly_markers=True,
+        climate_variable=climate_variable,
     )
 
   if not np.allclose(actual_values, expected_output, rtol=1e-6, atol=1e-6):
     difference = np.abs(actual_values - expected_output)
     raise ObjectiveMismatch(
-        "Spinup DRIVINGTAIR differs from the independently resampled "
-        "first-30-year input cycle; maximum absolute difference is {:.6g}"
+        "Spinup {} differs from the independently resampled ".format(
+            variable["output"]
+        )
+        + "first-30-year input cycle; maximum absolute difference is {:.6g}"
         .format(np.nanmax(difference))
     )
 
@@ -577,24 +673,34 @@ def test_spinup_driving_tair_recycles_first_30_input_years(
     raises=ObjectiveMismatch,
     reason="Known Climate::monthly2daily interpolation defect",
 )
-def test_transient_driving_tair_matches_monthly_input(
-    bundle_input_directory, tmp_path
+@pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
+def test_transient_driving_variable_matches_monthly_input(
+    bundle_input_directory, tmp_path, climate_variable
 ):
-  """Transient daily air temperature follows the input climate years."""
+  """Transient daily driving data follows the input climate years."""
+  variable = CLIMATE_VARIABLES[climate_variable]
   input_file = _historic_climate_file(bundle_input_directory)
   with xr.open_dataset(input_file) as dataset:
-    input_values = dataset["tair"].isel(x=PIXEL_X, y=PIXEL_Y).values
+    _assert_units(dataset, climate_variable, variable["units"])
+    input_values = dataset[climate_variable].isel(
+        x=PIXEL_X, y=PIXEL_Y
+    ).values
 
   transient_input = input_values[: TRANSIENT_YEARS * 12]
   expected_values = _monthly_years_to_daily(
       input_values[: (TRANSIENT_YEARS + 1) * 12]
   )
-  output_file = _run_transient(_setup_run(tmp_path, bundle_input_directory))
+  output_file = _run_transient(
+      _setup_run(tmp_path, bundle_input_directory, climate_variable),
+      climate_variable,
+  )
 
   assert output_file.exists()
   with nc.Dataset(output_file) as dataset:
+    output_variable = variable["output"]
+    _assert_output_units(dataset, output_variable, variable["units"])
     actual_values = np.asarray(
-        dataset.variables["DRIVINGTAIR"][:, PIXEL_Y, PIXEL_X]
+        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
     )
 
   expected_output = np.resize(expected_values, actual_values.size)
@@ -606,19 +712,23 @@ def test_transient_driving_tair_matches_monthly_input(
         transient_input,
         actual_values,
         expected_output,
-        plot_path / "transient-driving-tair.png",
+        plot_path / "transient-driving-{}.png".format(climate_variable),
         stage="transient",
         plot_years=TRANSIENT_YEARS,
         use_climatology=False,
         show_monthly_markers=True,
+        climate_variable=climate_variable,
     )
 
   if not np.allclose(actual_values, expected_output, rtol=1e-6, atol=1e-6):
     difference = np.abs(actual_values - expected_output)
     raise ObjectiveMismatch(
-        "Transient DRIVINGTAIR differs from the independently resampled "
-        "input climate; maximum absolute difference is {:.6g}"
-        .format(np.nanmax(difference))
+        "Transient {} differs from the independently resampled ".format(
+            variable["output"]
+        )
+        + "input climate; maximum absolute difference is {:.6g}".format(
+            np.nanmax(difference)
+        )
     )
 
 
@@ -627,25 +737,34 @@ def test_transient_driving_tair_matches_monthly_input(
     raises=ObjectiveMismatch,
     reason="Known Climate::monthly2daily interpolation defect",
 )
-def test_scenario_driving_tair_matches_monthly_input(
-    bundle_input_directory, tmp_path
+@pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
+def test_scenario_driving_variable_matches_monthly_input(
+    bundle_input_directory, tmp_path, climate_variable
 ):
-  """Scenario daily air temperature follows projected input climate years."""
-  run_directory = _setup_run(tmp_path, bundle_input_directory)
+  """Scenario daily driving data follows projected input climate years."""
+  variable = CLIMATE_VARIABLES[climate_variable]
+  run_directory = _setup_run(
+      tmp_path, bundle_input_directory, climate_variable
+  )
   input_file = _projected_climate_file(run_directory)
   with xr.open_dataset(input_file) as dataset:
-    input_values = dataset["tair"].isel(x=PIXEL_X, y=PIXEL_Y).values
+    _assert_units(dataset, climate_variable, variable["units"])
+    input_values = dataset[climate_variable].isel(
+        x=PIXEL_X, y=PIXEL_Y
+    ).values
 
   scenario_input = input_values[: SCENARIO_YEARS * 12]
   expected_values = _monthly_years_to_daily(
       input_values[: (SCENARIO_YEARS + 1) * 12]
   )
-  output_file = _run_scenario(run_directory)
+  output_file = _run_scenario(run_directory, climate_variable)
 
   assert output_file.exists()
   with nc.Dataset(output_file) as dataset:
+    output_variable = variable["output"]
+    _assert_output_units(dataset, output_variable, variable["units"])
     actual_values = np.asarray(
-        dataset.variables["DRIVINGTAIR"][:, PIXEL_Y, PIXEL_X]
+        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
     )
 
   expected_output = np.resize(expected_values, actual_values.size)
@@ -657,17 +776,21 @@ def test_scenario_driving_tair_matches_monthly_input(
         scenario_input,
         actual_values,
         expected_output,
-        plot_path / "scenario-driving-tair.png",
+        plot_path / "scenario-driving-{}.png".format(climate_variable),
         stage="scenario",
         plot_years=SCENARIO_YEARS,
         use_climatology=False,
         show_monthly_markers=True,
+        climate_variable=climate_variable,
     )
 
   if not np.allclose(actual_values, expected_output, rtol=1e-6, atol=1e-6):
     difference = np.abs(actual_values - expected_output)
     raise ObjectiveMismatch(
-        "Scenario DRIVINGTAIR differs from the independently resampled "
-        "projected climate; maximum absolute difference is {:.6g}"
-        .format(np.nanmax(difference))
+        "Scenario {} differs from the independently resampled ".format(
+            variable["output"]
+        )
+        + "projected climate; maximum absolute difference is {:.6g}".format(
+            np.nanmax(difference)
+        )
     )

@@ -15,7 +15,7 @@
       "owner": "@model-maintainers"
     },
     {
-      "id": "equilibrium-driving-tair-objective",
+      "id": "climate-driving-objective",
       "path": "pyddt/tests/test_scientific_objective_input.py",
       "owner": "@model-maintainers"
     }
@@ -29,7 +29,7 @@
   ],
   "quarantines": [
     {
-      "id": "equilibrium-driving-tair-objective",
+      "id": "climate-driving-objective",
       "path": "pyddt/tests/test_scientific_objective_input.py",
       "reason": "The test exposes the known Climate::monthly2daily interpolation defect and is expected to fail until that defect is corrected.",
       "owner": "@model-maintainers",

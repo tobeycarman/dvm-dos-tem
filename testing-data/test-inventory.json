@@ -83,7 +83,7 @@
       "size": "fast"
     },
     {
-      "id": "equilibrium-driving-tair-objective",
+      "id": "climate-driving-objective",
       "kind": "pytest",
       "path": "pyddt/tests/test_scientific_objective_input.py",
       "suites": ["objective"],

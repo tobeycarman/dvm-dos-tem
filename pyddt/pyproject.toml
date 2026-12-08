@@ -29,6 +29,7 @@ dependencies = [
   "pandas",
   "matplotlib",
   "netCDF4",
+  "cfunits",
   "lhsmdu",
   "xarray"
 ]

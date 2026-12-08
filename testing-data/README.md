@@ -68,16 +68,18 @@ The complete harness design, including test labels, suite selection, pytest
 collection, GoogleTest targets, and registration rules, is documented in the
 Sphinx [Testing chapter](../docs_src/sphinx/source/testing.rst).
 
-The initial equilibrium climate-driver objective test can optionally write a
-diagnostic plot while it runs:
+The climate-driver objective tests can optionally write diagnostic plots while
+they run:
 
 ```bash
 docker compose exec -T -e DVMDOSTEM_OBJECTIVE_PLOTS_DIR=/data/workflows/objective-plots \
   dvmdostem-dev pytest -q pyddt/tests/test_scientific_objective_input.py
 ```
 
-The test is currently quarantined because it exposes a known interpolation
-defect. Its setup and model-execution failures are not quarantined.
+  The tests cover equilibrium, spinup, transient, and scenario ingestion for
+  `DRIVINGTAIR` and `DRIVINGNIRR`. They are currently quarantined because they
+  expose a known interpolation defect. Setup and model-execution failures are
+  not quarantined.
 
 ## Adding Test Data
 
