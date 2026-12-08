@@ -77,9 +77,9 @@ docker compose exec -T -e DVMDOSTEM_OBJECTIVE_PLOTS_DIR=/data/workflows/objectiv
 ```
 
   The tests cover equilibrium, spinup, transient, and scenario ingestion for
-  `DRIVINGTAIR` and `DRIVINGNIRR`. They are currently quarantined because they
-  expose a known interpolation defect. Setup and model-execution failures are
-  not quarantined.
+  `DRIVINGTAIR`, `DRIVINGNIRR`, and `DRIVINGVAPO`. They are currently
+  quarantined because they expose known interpolation and input-unit behavior.
+  Setup and model-execution failures are not quarantined.
 
 ## Adding Test Data
 

@@ -52,14 +52,22 @@ SCENARIO_YEARS = 8
 
 CLIMATE_VARIABLES = {
     "tair": {
+        "input": "tair",
         "output": "DRIVINGTAIR",
         "units": "degree_C",
         "label": "Temperature",
     },
     "nirr": {
+        "input": "nirr",
         "output": "DRIVINGNIRR",
         "units": "W/m2",
         "label": "Near-infrared radiation",
+    },
+    "vapor_press": {
+        "input": "vapor_press",
+        "output": "DRIVINGVAPO",
+        "units": "hPa",
+        "label": "Vapor pressure",
     },
 }
 
@@ -366,6 +374,27 @@ def _assert_output_units(dataset, variable_name, expected_units):
   )
 
 
+def _read_climate_values(dataset, climate_variable):
+  """Read one input variable and convert it to the output variable's units."""
+  variable = CLIMATE_VARIABLES[climate_variable]
+  input_variable = variable["input"]
+  _assert_units(dataset, input_variable, variable["units"])
+  input_units = dataset[input_variable].attrs["units"]
+  try:
+    values = Units.conform(
+        dataset[input_variable].isel(x=PIXEL_X, y=PIXEL_Y).values,
+        Units(input_units),
+        Units(variable["units"]),
+    )
+  except (TypeError, ValueError) as exc:
+    raise AssertionError(
+        "Could not convert {} from {!r} to {!r}".format(
+            input_variable, input_units, variable["units"]
+        )
+    ) from exc
+  return np.asarray(values)
+
+
 def _write_diagnostic_plot(
     input_values,
     actual_values,
@@ -581,7 +610,7 @@ def scenario_run(bundle_input_directory, tmp_path_factory):
     raises=ObjectiveMismatch,
     reason="Known Climate::monthly2daily interpolation defect",
 )
-@pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
+@pytest.mark.parametrize("climate_variable", list(CLIMATE_VARIABLES))
 def test_equilibrium_driving_variable_matches_monthly_input(
     bundle_input_directory, equilibrium_run, climate_variable
 ):
@@ -589,10 +618,7 @@ def test_equilibrium_driving_variable_matches_monthly_input(
   variable = CLIMATE_VARIABLES[climate_variable]
   input_file = _historic_climate_file(bundle_input_directory)
   with xr.open_dataset(input_file) as dataset:
-    _assert_units(dataset, climate_variable, variable["units"])
-    input_values = dataset[climate_variable].isel(
-        x=PIXEL_X, y=PIXEL_Y
-    ).values
+    input_values = _read_climate_values(dataset, climate_variable)
 
   expected_monthly = input_values[: BASELINE_YEARS * 12].reshape(
       BASELINE_YEARS, 12
@@ -633,7 +659,7 @@ def test_equilibrium_driving_variable_matches_monthly_input(
     raises=ObjectiveMismatch,
     reason="Known Climate::monthly2daily interpolation defect",
 )
-@pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
+@pytest.mark.parametrize("climate_variable", list(CLIMATE_VARIABLES))
 def test_spinup_driving_variable_recycles_first_30_input_years(
     bundle_input_directory, spinup_run, climate_variable
 ):
@@ -641,10 +667,7 @@ def test_spinup_driving_variable_recycles_first_30_input_years(
   variable = CLIMATE_VARIABLES[climate_variable]
   input_file = _historic_climate_file(bundle_input_directory)
   with xr.open_dataset(input_file) as dataset:
-    _assert_units(dataset, climate_variable, variable["units"])
-    input_values = dataset[climate_variable].isel(
-        x=PIXEL_X, y=PIXEL_Y
-    ).values
+    input_values = _read_climate_values(dataset, climate_variable)
 
   first_30_years = input_values[: BASELINE_YEARS * 12]
   expected_values = _monthly_years_to_daily(
@@ -708,7 +731,7 @@ def test_spinup_driving_variable_recycles_first_30_input_years(
     raises=ObjectiveMismatch,
     reason="Known Climate::monthly2daily interpolation defect",
 )
-@pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
+@pytest.mark.parametrize("climate_variable", list(CLIMATE_VARIABLES))
 def test_transient_driving_variable_matches_monthly_input(
     bundle_input_directory, transient_run, climate_variable
 ):
@@ -716,10 +739,7 @@ def test_transient_driving_variable_matches_monthly_input(
   variable = CLIMATE_VARIABLES[climate_variable]
   input_file = _historic_climate_file(bundle_input_directory)
   with xr.open_dataset(input_file) as dataset:
-    _assert_units(dataset, climate_variable, variable["units"])
-    input_values = dataset[climate_variable].isel(
-        x=PIXEL_X, y=PIXEL_Y
-    ).values
+    input_values = _read_climate_values(dataset, climate_variable)
 
   transient_input = input_values[: TRANSIENT_YEARS * 12]
   expected_values = _monthly_years_to_daily(
@@ -764,7 +784,7 @@ def test_transient_driving_variable_matches_monthly_input(
     raises=ObjectiveMismatch,
     reason="Known Climate::monthly2daily interpolation defect",
 )
-@pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
+@pytest.mark.parametrize("climate_variable", list(CLIMATE_VARIABLES))
 def test_scenario_driving_variable_matches_monthly_input(
     scenario_run, climate_variable
 ):
@@ -773,10 +793,7 @@ def test_scenario_driving_variable_matches_monthly_input(
   run_directory, output_directory = scenario_run
   input_file = _projected_climate_file(run_directory)
   with xr.open_dataset(input_file) as dataset:
-    _assert_units(dataset, climate_variable, variable["units"])
-    input_values = dataset[climate_variable].isel(
-        x=PIXEL_X, y=PIXEL_Y
-    ).values
+    input_values = _read_climate_values(dataset, climate_variable)
 
   scenario_input = input_values[: SCENARIO_YEARS * 12]
   expected_values = _monthly_years_to_daily(
