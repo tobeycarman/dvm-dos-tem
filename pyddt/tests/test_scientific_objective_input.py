@@ -141,29 +141,34 @@ def _historic_climate_file(input_directory):
   return matches[0]
 
 
-def _configure_daily_driving_variable(run_directory, output_variable):
-  """Enable only one daily driving variable in the copied output specification."""
+def _configure_daily_driving_variables(run_directory):
+  """Enable all daily driving variables used by the objective tests."""
   output_spec = run_directory / "config" / "output_spec.csv"
   rows = outspec.csv_file_to_data_dict_list(output_spec)
   outspec.all_vars_off(rows)
 
-  found = False
+  output_variables = {
+      variable["output"] for variable in CLIMATE_VARIABLES.values()
+  }
+  found_variables = set()
   for row in rows:
-    if row["Name"] == output_variable:
+    if row["Name"] in output_variables:
       row["Daily"] = "d"
-      found = True
+      found_variables.add(row["Name"])
 
-  if not found:
+  missing_variables = output_variables - found_variables
+  if missing_variables:
     raise AssertionError(
-        "{} is missing from the output specification".format(output_variable)
+        "Missing driving variables from output specification: {}".format(
+            sorted(missing_variables)
+        )
     )
 
   outspec.write_data_to_csv(rows, output_spec)
 
 
-def _setup_run(tmp_path, bundle_input_directory, climate_variable="tair"):
-  variable = CLIMATE_VARIABLES[climate_variable]
-  run_directory = tmp_path / "equilibrium-{}".format(climate_variable)
+def _setup_run(tmp_path, bundle_input_directory):
+  run_directory = tmp_path / "climate-driving"
   swd.cmdline_run(
       swd.cmdline_parse([
           "--force",
@@ -181,7 +186,7 @@ def _setup_run(tmp_path, bundle_input_directory, climate_variable="tair"):
           str(run_directory / "run-mask.nc"),
       ])
   )
-  _configure_daily_driving_variable(run_directory, variable["output"])
+  _configure_daily_driving_variables(run_directory)
   return run_directory
 
 
@@ -213,18 +218,16 @@ def _run_stage(
   return pathlib.Path(output_directory)
 
 
-def _run_equilibrium(run_directory, climate_variable="tair"):
-  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
+def _run_equilibrium(run_directory):
   return _run_stage(
       run_directory,
       run_directory / "output",
       ["-p", "20", "-e", "100", "-s", "0", "-t", "0", "-n", "0"],
       "output_nc_eq",
-  ) / "{}_daily_eq.nc".format(output_variable)
+  )
 
 
-def _run_spinup(run_directory, climate_variable="tair"):
-  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
+def _run_spinup(run_directory):
   equilibrium_output = _run_stage(
       run_directory,
       run_directory / "spinup-equilibrium",
@@ -237,11 +240,10 @@ def _run_spinup(run_directory, climate_variable="tair"):
       ["-p", "0", "-e", "0", "-s", "70", "-t", "0", "-n", "0"],
       "output_nc_sp",
       restart_from=equilibrium_output / "restart-eq.nc",
-  ) / "{}_daily_sp.nc".format(output_variable)
+  )
 
 
-def _run_transient(run_directory, climate_variable="tair"):
-  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
+def _run_transient(run_directory):
   equilibrium_output = _run_stage(
       run_directory,
       run_directory / "transient-equilibrium",
@@ -262,11 +264,10 @@ def _run_transient(run_directory, climate_variable="tair"):
        "-n", "0"],
       "output_nc_tr",
       restart_from=spinup_output / "restart-sp.nc",
-  ) / "{}_daily_tr.nc".format(output_variable)
+  )
 
 
-def _run_scenario(run_directory, climate_variable="tair"):
-  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
+def _run_scenario(run_directory):
   equilibrium_output = _run_stage(
       run_directory,
       run_directory / "scenario-equilibrium",
@@ -294,7 +295,25 @@ def _run_scenario(run_directory, climate_variable="tair"):
        "-n", str(SCENARIO_YEARS)],
       "output_nc_sc",
       restart_from=transient_output / "restart-tr.nc",
-  ) / "{}_daily_sc.nc".format(output_variable)
+  )
+
+
+def _daily_output_file(output_directory, stage, climate_variable):
+  output_variable = CLIMATE_VARIABLES[climate_variable]["output"]
+  return output_directory / "{}_daily_{}.nc".format(output_variable, stage)
+
+
+def _read_daily_output(output_directory, stage, climate_variable):
+  """Read and validate one driving variable from a shared stage output."""
+  variable = CLIMATE_VARIABLES[climate_variable]
+  output_file = _daily_output_file(output_directory, stage, climate_variable)
+  assert output_file.exists()
+  with nc.Dataset(output_file) as dataset:
+    output_variable = variable["output"]
+    _assert_output_units(dataset, output_variable, variable["units"])
+    return np.asarray(
+        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
+    )
 
 
 def _projected_climate_file(run_directory):
@@ -525,6 +544,38 @@ def bundle_input_directory():
   return input_directory
 
 
+@pytest.fixture(scope="module")
+def equilibrium_run(bundle_input_directory, tmp_path_factory):
+  run_directory = _setup_run(
+      tmp_path_factory.mktemp("equilibrium"), bundle_input_directory
+  )
+  return run_directory, _run_equilibrium(run_directory)
+
+
+@pytest.fixture(scope="module")
+def spinup_run(bundle_input_directory, tmp_path_factory):
+  run_directory = _setup_run(
+      tmp_path_factory.mktemp("spinup"), bundle_input_directory
+  )
+  return run_directory, _run_spinup(run_directory)
+
+
+@pytest.fixture(scope="module")
+def transient_run(bundle_input_directory, tmp_path_factory):
+  run_directory = _setup_run(
+      tmp_path_factory.mktemp("transient"), bundle_input_directory
+  )
+  return run_directory, _run_transient(run_directory)
+
+
+@pytest.fixture(scope="module")
+def scenario_run(bundle_input_directory, tmp_path_factory):
+  run_directory = _setup_run(
+      tmp_path_factory.mktemp("scenario"), bundle_input_directory
+  )
+  return run_directory, _run_scenario(run_directory)
+
+
 @pytest.mark.xfail(
     strict=True,
     raises=ObjectiveMismatch,
@@ -532,7 +583,7 @@ def bundle_input_directory():
 )
 @pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
 def test_equilibrium_driving_variable_matches_monthly_input(
-    bundle_input_directory, tmp_path, climate_variable
+    bundle_input_directory, equilibrium_run, climate_variable
 ):
   """Equilibrium daily driving data follows the 30-year input climatology."""
   variable = CLIMATE_VARIABLES[climate_variable]
@@ -547,18 +598,10 @@ def test_equilibrium_driving_variable_matches_monthly_input(
       BASELINE_YEARS, 12
   ).mean(axis=0)
   expected_daily = _monthly_to_daily(expected_monthly)
-  output_file = _run_equilibrium(
-      _setup_run(tmp_path, bundle_input_directory, climate_variable),
-      climate_variable,
+  _, output_directory = equilibrium_run
+  actual_values = _read_daily_output(
+      output_directory, "eq", climate_variable
   )
-
-  assert output_file.exists()
-  with nc.Dataset(output_file) as dataset:
-    output_variable = variable["output"]
-    _assert_output_units(dataset, output_variable, variable["units"])
-    actual_values = np.asarray(
-        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
-    )
 
   expected_values = np.resize(expected_daily, actual_values.size)
   plot_directory = os.environ.get("DVMDOSTEM_OBJECTIVE_PLOTS_DIR")
@@ -592,7 +635,7 @@ def test_equilibrium_driving_variable_matches_monthly_input(
 )
 @pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
 def test_spinup_driving_variable_recycles_first_30_input_years(
-    bundle_input_directory, tmp_path, climate_variable
+    bundle_input_directory, spinup_run, climate_variable
 ):
   """Spinup repeats the first 30 input climate years."""
   variable = CLIMATE_VARIABLES[climate_variable]
@@ -607,18 +650,10 @@ def test_spinup_driving_variable_recycles_first_30_input_years(
   expected_values = _monthly_years_to_daily(
       input_values[: (BASELINE_YEARS + 1) * 12]
   )
-  output_file = _run_spinup(
-      _setup_run(tmp_path, bundle_input_directory, climate_variable),
-      climate_variable,
+  _, output_directory = spinup_run
+  actual_values = _read_daily_output(
+      output_directory, "sp", climate_variable
   )
-
-  assert output_file.exists()
-  with nc.Dataset(output_file) as dataset:
-    output_variable = variable["output"]
-    _assert_output_units(dataset, output_variable, variable["units"])
-    actual_values = np.asarray(
-        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
-    )
 
   cycle_days = BASELINE_YEARS * 365
   assert actual_values.size >= 2 * cycle_days
@@ -675,7 +710,7 @@ def test_spinup_driving_variable_recycles_first_30_input_years(
 )
 @pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
 def test_transient_driving_variable_matches_monthly_input(
-    bundle_input_directory, tmp_path, climate_variable
+    bundle_input_directory, transient_run, climate_variable
 ):
   """Transient daily driving data follows the input climate years."""
   variable = CLIMATE_VARIABLES[climate_variable]
@@ -690,18 +725,10 @@ def test_transient_driving_variable_matches_monthly_input(
   expected_values = _monthly_years_to_daily(
       input_values[: (TRANSIENT_YEARS + 1) * 12]
   )
-  output_file = _run_transient(
-      _setup_run(tmp_path, bundle_input_directory, climate_variable),
-      climate_variable,
+  _, output_directory = transient_run
+  actual_values = _read_daily_output(
+      output_directory, "tr", climate_variable
   )
-
-  assert output_file.exists()
-  with nc.Dataset(output_file) as dataset:
-    output_variable = variable["output"]
-    _assert_output_units(dataset, output_variable, variable["units"])
-    actual_values = np.asarray(
-        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
-    )
 
   expected_output = np.resize(expected_values, actual_values.size)
   plot_directory = os.environ.get("DVMDOSTEM_OBJECTIVE_PLOTS_DIR")
@@ -739,13 +766,11 @@ def test_transient_driving_variable_matches_monthly_input(
 )
 @pytest.mark.parametrize("climate_variable", ["tair", "nirr"])
 def test_scenario_driving_variable_matches_monthly_input(
-    bundle_input_directory, tmp_path, climate_variable
+    scenario_run, climate_variable
 ):
   """Scenario daily driving data follows projected input climate years."""
   variable = CLIMATE_VARIABLES[climate_variable]
-  run_directory = _setup_run(
-      tmp_path, bundle_input_directory, climate_variable
-  )
+  run_directory, output_directory = scenario_run
   input_file = _projected_climate_file(run_directory)
   with xr.open_dataset(input_file) as dataset:
     _assert_units(dataset, climate_variable, variable["units"])
@@ -757,15 +782,9 @@ def test_scenario_driving_variable_matches_monthly_input(
   expected_values = _monthly_years_to_daily(
       input_values[: (SCENARIO_YEARS + 1) * 12]
   )
-  output_file = _run_scenario(run_directory, climate_variable)
-
-  assert output_file.exists()
-  with nc.Dataset(output_file) as dataset:
-    output_variable = variable["output"]
-    _assert_output_units(dataset, output_variable, variable["units"])
-    actual_values = np.asarray(
-        dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
-    )
+  actual_values = _read_daily_output(
+      output_directory, "sc", climate_variable
+  )
 
   expected_output = np.resize(expected_values, actual_values.size)
   plot_directory = os.environ.get("DVMDOSTEM_OBJECTIVE_PLOTS_DIR")
