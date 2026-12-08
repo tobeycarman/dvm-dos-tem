@@ -9,6 +9,8 @@ scenario stages, and verifes the following:
  - spinup should recycle the first N years of the historic climate data
  - transient should use the historic climate data for the corresponding years
  - scenario should use the projected climate data for the corresponding years
+  - precipitation should be allocated daily and split into rain and snow using
+    the independently resampled air temperature
  - all stages should be compared against the independently resampled daily
    climate derived from the monthly values
 
@@ -70,6 +72,19 @@ CLIMATE_VARIABLES = {
         "label": "Vapor pressure",
     },
 }
+PRECIPITATION_OUTPUTS = {
+    "rain": {
+        "output": "DRIVINGRAINFALL",
+        "units": "mm",
+    },
+    "snow": {
+        "output": "DRIVINGSNOWFALL",
+        "units": "mm",
+    },
+}
+MONTH_LENGTHS = np.array(
+    [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+)
 
 
 class ObjectiveMismatch(AssertionError):
@@ -158,6 +173,9 @@ def _configure_daily_driving_variables(run_directory):
   output_variables = {
       variable["output"] for variable in CLIMATE_VARIABLES.values()
   }
+  output_variables.update(
+      variable["output"] for variable in PRECIPITATION_OUTPUTS.values()
+  )
   found_variables = set()
   for row in rows:
     if row["Name"] in output_variables:
@@ -314,11 +332,24 @@ def _daily_output_file(output_directory, stage, climate_variable):
 def _read_daily_output(output_directory, stage, climate_variable):
   """Read and validate one driving variable from a shared stage output."""
   variable = CLIMATE_VARIABLES[climate_variable]
-  output_file = _daily_output_file(output_directory, stage, climate_variable)
+  return _read_daily_output_variable(
+      output_directory,
+      stage,
+      variable["output"],
+      variable["units"],
+  )
+
+
+def _read_daily_output_variable(
+    output_directory, stage, output_variable, expected_units
+):
+  """Read and validate one daily output variable from a shared stage output."""
+  output_file = output_directory / "{}_daily_{}.nc".format(
+      output_variable, stage
+  )
   assert output_file.exists()
   with nc.Dataset(output_file) as dataset:
-    output_variable = variable["output"]
-    _assert_output_units(dataset, output_variable, variable["units"])
+    _assert_output_units(dataset, output_variable, expected_units)
     return np.asarray(
         dataset.variables[output_variable][:, PIXEL_Y, PIXEL_X]
     )
@@ -374,25 +405,208 @@ def _assert_output_units(dataset, variable_name, expected_units):
   )
 
 
-def _read_climate_values(dataset, climate_variable):
-  """Read one input variable and convert it to the output variable's units."""
-  variable = CLIMATE_VARIABLES[climate_variable]
-  input_variable = variable["input"]
-  _assert_units(dataset, input_variable, variable["units"])
+def _read_input_values(dataset, input_variable, output_units):
+  """Read one input variable and convert it to the requested output units."""
+  _assert_units(dataset, input_variable, output_units)
   input_units = dataset[input_variable].attrs["units"]
   try:
     values = Units.conform(
         dataset[input_variable].isel(x=PIXEL_X, y=PIXEL_Y).values,
         Units(input_units),
-        Units(variable["units"]),
+        Units(output_units),
     )
   except (TypeError, ValueError) as exc:
     raise AssertionError(
         "Could not convert {} from {!r} to {!r}".format(
-            input_variable, input_units, variable["units"]
+            input_variable, input_units, output_units
         )
     ) from exc
   return np.asarray(values)
+
+
+def _read_climate_values(dataset, climate_variable):
+  """Read one climate input variable in its output variable's units."""
+  variable = CLIMATE_VARIABLES[climate_variable]
+  return _read_input_values(
+      dataset, variable["input"], variable["units"]
+  )
+
+
+def _monthly_precipitation_to_daily(monthly_temperature, monthly_precip):
+  """Independently reproduce the model's daily precipitation allocation.
+
+  The model allocates each monthly precipitation total to event-duration
+  slots using the Willmott/Qianlai algorithm before applying the rain/snow
+  temperature split. This is a direct Python transcription of that
+  allocation algorithm; it does not use model output.
+  """
+  monthly_temperature = np.asarray(monthly_temperature, dtype=float)
+  monthly_precip = np.asarray(monthly_precip, dtype=float)
+  if monthly_temperature.shape != (12,) or monthly_precip.shape != (12,):
+    raise ValueError("monthly temperature and precipitation must have 12 values")
+
+  daily_precipitation = []
+  for month_index, (temperature, precipitation) in enumerate(
+      zip(monthly_temperature, monthly_precip)
+  ):
+    days = int(MONTH_LENGTHS[month_index])
+    precip_inches = precipitation / 10.0 / 2.54
+    rain_duration = 1.778
+    snow_duration = 0.635
+    event_rate = 0.5
+
+    if temperature <= 0.0:
+      if precip_inches <= 1.0:
+        base_events, temperature_events, snow_events = 1.0, 0.0, 1.0
+      else:
+        base_events, temperature_events, snow_events = 1.0, 1.0, 1.0
+    elif precip_inches <= 1.0:
+      base_events, temperature_events, snow_events = 1.0, 0.0, 1.0
+    elif precip_inches <= 2.5:
+      base_events, temperature_events, snow_events = 1.0, 1.0, 1.0
+    elif precip_inches <= 4.0:
+      base_events, snow_events = 1.0, 4.0
+      temperature_events = 1.0 if precip_inches < 3.7 else 2.0
+    elif precip_inches <= 5.0:
+      base_events, snow_events = 1.0, 4.0
+      temperature_events = 1.0 if precip_inches < 4.43 else 2.0
+    elif precip_inches <= 7.0:
+      base_events, snow_events = 2.0, 4.0
+      temperature_events = 1.0 if precip_inches < 5.65 else 2.0
+    elif precip_inches <= 9.0:
+      base_events, snow_events = 2.0, 6.0
+      temperature_events = 3.0 if precip_inches < 8.21 else 4.0
+    elif precip_inches <= 11.0:
+      base_events, snow_events = 3.0, 6.0
+      temperature_events = 4.0 if precip_inches < 10.0 else 5.0
+    else:
+      base_events, snow_events = 4.0, 7.0
+      temperature_events = 4.0 if precip_inches < 13.0 else 5.0
+
+    base_duration = snow_duration * snow_events
+    temperature_duration = rain_duration * temperature_events
+    remainder = (precip_inches * 2.54 - base_duration -
+                 rain_duration * temperature_events) / base_events
+    remainder_duration = remainder / event_rate
+    remainder_duration = max(remainder_duration, 0.01)
+
+    total_events = int(base_events + temperature_events)
+    events_per_group = days // total_events
+    extra_events = days - total_events * events_per_group
+    rain_durations = np.zeros(days + 1)
+    event_index = 0
+    for group_index in range(1, total_events + 1):
+      if group_index <= int(base_events):
+        event_count = events_per_group
+        for event_index_in_group in range(1, event_count + 1):
+          event_index += 1
+          if event_index_in_group == event_count:
+            rain_durations[event_index] = remainder_duration
+
+      if group_index <= int(temperature_events):
+        event_count = events_per_group
+        if group_index == 1:
+          event_count += extra_events
+        for event_index_in_group in range(1, event_count + 1):
+          event_index += 1
+          if event_index_in_group == event_count:
+            rain_durations[event_index] = rain_duration / event_rate
+
+    active_duration = rain_durations[1:].sum()
+    if active_duration > 0.0:
+      daily_precipitation.append(
+          rain_durations[1:] * (precipitation / active_duration)
+      )
+    else:
+      daily_precipitation.append(np.zeros(days))
+
+  return np.concatenate(daily_precipitation)
+
+
+def _split_precipitation_by_temperature(daily_temperature, daily_precip):
+  """Apply the model's Willmott split independently."""
+  daily_temperature = np.asarray(daily_temperature)
+  daily_precip = np.asarray(daily_precip)
+  rain = np.where(daily_temperature > 0.0, daily_precip, 0.0)
+  snow = np.where(daily_temperature <= 0.0, daily_precip, 0.0)
+  return rain, snow
+
+
+def _monthly_years_precipitation_to_daily(monthly_temperature, monthly_precip):
+  """Allocate precipitation for each consecutive input year."""
+  monthly_temperature = np.asarray(monthly_temperature).reshape(-1, 12)
+  monthly_precip = np.asarray(monthly_precip).reshape(-1, 12)
+  return np.concatenate([
+      _monthly_precipitation_to_daily(temperature, precipitation)
+      for temperature, precipitation in zip(
+          monthly_temperature, monthly_precip
+      )
+  ])
+
+
+def _expected_precipitation_outputs(
+    monthly_temperature,
+    monthly_precip,
+    stage,
+    output_size,
+):
+  """Return independently expected daily rain and snow for one stage."""
+  if stage == "eq":
+    monthly_temperature = monthly_temperature.reshape(-1, 12).mean(axis=0)
+    monthly_precip = monthly_precip.reshape(-1, 12).mean(axis=0)
+    daily_temperature = _monthly_to_daily(monthly_temperature)
+    daily_precip = _monthly_precipitation_to_daily(
+        monthly_temperature, monthly_precip
+    )
+  else:
+    daily_temperature = _monthly_years_to_daily(monthly_temperature)
+    daily_precip = _monthly_years_precipitation_to_daily(
+        monthly_temperature[:-12], monthly_precip
+    )
+
+  rain, snow = _split_precipitation_by_temperature(
+      daily_temperature, daily_precip
+  )
+  return np.resize(rain, output_size), np.resize(snow, output_size)
+
+
+def _check_precipitation_output(
+    input_file,
+    output_directory,
+    stage,
+    precip_output,
+    monthly_temperature,
+    monthly_precip,
+):
+  """Compare one independently expected rain/snow output with the model."""
+  output = PRECIPITATION_OUTPUTS[precip_output]
+  actual_values = _read_daily_output_variable(
+      output_directory,
+      stage,
+      output["output"],
+      output["units"],
+  )
+  with xr.open_dataset(input_file) as dataset:
+    _assert_units(dataset, "precip", output["units"])
+    expected_rain, expected_snow = _expected_precipitation_outputs(
+        monthly_temperature,
+        monthly_precip,
+        stage,
+        actual_values.size,
+    )
+
+  expected_values = {
+      "rain": expected_rain,
+      "snow": expected_snow,
+  }[precip_output]
+  if not np.allclose(actual_values, expected_values, rtol=1e-6, atol=1e-6):
+    difference = np.abs(actual_values - expected_values)
+    raise ObjectiveMismatch(
+        "{} differs from the independently calculated precipitation "
+        "partition; maximum absolute difference is {:.6g}".format(
+            output["output"], np.nanmax(difference)
+        )
+    )
 
 
 def _write_diagnostic_plot(
@@ -830,3 +1044,107 @@ def test_scenario_driving_variable_matches_monthly_input(
             np.nanmax(difference)
         )
     )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ObjectiveMismatch,
+    reason="Known precipitation interpolation or partitioning mismatch",
+)
+@pytest.mark.parametrize("precip_output", list(PRECIPITATION_OUTPUTS))
+def test_equilibrium_precipitation_partition(
+    bundle_input_directory, equilibrium_run, precip_output
+):
+  """Equilibrium precipitation is independently partitioned into rain/snow."""
+  input_file = _historic_climate_file(bundle_input_directory)
+  with xr.open_dataset(input_file) as dataset:
+    monthly_temperature = _read_climate_values(dataset, "tair")
+    monthly_precip = _read_input_values(dataset, "precip", "mm")
+
+  _, output_directory = equilibrium_run
+  _check_precipitation_output(
+      input_file,
+      output_directory,
+      "eq",
+      precip_output,
+      monthly_temperature[: BASELINE_YEARS * 12],
+      monthly_precip[: BASELINE_YEARS * 12],
+  )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ObjectiveMismatch,
+    reason="Known precipitation interpolation or partitioning mismatch",
+)
+@pytest.mark.parametrize("precip_output", list(PRECIPITATION_OUTPUTS))
+def test_spinup_precipitation_partition(
+    bundle_input_directory, spinup_run, precip_output
+):
+  """Spinup precipitation is independently partitioned into rain/snow."""
+  input_file = _historic_climate_file(bundle_input_directory)
+  with xr.open_dataset(input_file) as dataset:
+    monthly_temperature = _read_climate_values(dataset, "tair")
+    monthly_precip = _read_input_values(dataset, "precip", "mm")
+
+  _, output_directory = spinup_run
+  _check_precipitation_output(
+      input_file,
+      output_directory,
+      "sp",
+      precip_output,
+      monthly_temperature[: (BASELINE_YEARS + 1) * 12],
+      monthly_precip[: BASELINE_YEARS * 12],
+  )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ObjectiveMismatch,
+    reason="Known precipitation interpolation or partitioning mismatch",
+)
+@pytest.mark.parametrize("precip_output", list(PRECIPITATION_OUTPUTS))
+def test_transient_precipitation_partition(
+    bundle_input_directory, transient_run, precip_output
+):
+  """Transient precipitation is independently partitioned into rain/snow."""
+  input_file = _historic_climate_file(bundle_input_directory)
+  with xr.open_dataset(input_file) as dataset:
+    monthly_temperature = _read_climate_values(dataset, "tair")
+    monthly_precip = _read_input_values(dataset, "precip", "mm")
+
+  _, output_directory = transient_run
+  _check_precipitation_output(
+      input_file,
+      output_directory,
+      "tr",
+      precip_output,
+      monthly_temperature[: (TRANSIENT_YEARS + 1) * 12],
+      monthly_precip[: TRANSIENT_YEARS * 12],
+  )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ObjectiveMismatch,
+    reason="Known precipitation interpolation or partitioning mismatch",
+)
+@pytest.mark.parametrize("precip_output", list(PRECIPITATION_OUTPUTS))
+def test_scenario_precipitation_partition(
+    scenario_run, precip_output
+):
+  """Scenario precipitation is independently partitioned into rain/snow."""
+  run_directory, output_directory = scenario_run
+  input_file = _projected_climate_file(run_directory)
+  with xr.open_dataset(input_file) as dataset:
+    monthly_temperature = _read_climate_values(dataset, "tair")
+    monthly_precip = _read_input_values(dataset, "precip", "mm")
+
+  _check_precipitation_output(
+      input_file,
+      output_directory,
+      "sc",
+      precip_output,
+      monthly_temperature[: (SCENARIO_YEARS + 1) * 12],
+      monthly_precip[: SCENARIO_YEARS * 12],
+  )

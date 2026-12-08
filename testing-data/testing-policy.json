@@ -31,7 +31,7 @@
     {
       "id": "climate-driving-objective",
       "path": "pyddt/tests/test_scientific_objective_input.py",
-      "reason": "The test exposes the known Climate::monthly2daily interpolation defect and checks unresolved vapor-pressure unit conversion behavior; it is expected to fail until the model behavior is corrected and agreed.",
+      "reason": "The test exposes the known Climate::monthly2daily interpolation defect and checks unresolved climate-unit and precipitation-partition behavior; it is expected to fail until the model behavior is corrected and agreed.",
       "owner": "@model-maintainers",
       "expires_on": "2027-06-30"
     }
