@@ -1,8 +1,17 @@
-"""Scientific-objective coverage for equilibrium and spinup climate ingestion.
+"""Scientific-objective coverage for model's climate data ingestion.
 
-The tests compare daily ``DRIVINGTAIR`` with independently resampled input
-climate and verify the spinup recycling cycle. Set
-``DVMDOSTEM_OBJECTIVE_PLOTS_DIR`` to write diagnostic plots without changing
+The tests compare daily output variables such as  ``DRIVINGTAIR`` with
+independently resampled input climate for equilibrium, spinup, transient and
+scenario stages, and verifes the following:
+ - equlibrium should use a monthly climatology that is built from the first N
+   years of the inpput historic climate
+ - spinup should recycle the first N years of the historic climate data
+ - transient should use the historic climate data for the corresponding years
+ - scenario should use the projected climate data for the corresponding years
+ - all stages should be compared against the independently resampled daily
+   climate derived from the monthly values
+
+Set ``DVMDOSTEM_OBJECTIVE_PLOTS_DIR`` to write diagnostic plots without changing
 the pass/fail behavior.
 """
 
@@ -32,7 +41,12 @@ BUNDLE_LOCK = REPO_ROOT / "testing-data" / "bundle-lock.json"
 PIXEL_X = 1
 PIXEL_Y = 1
 BASELINE_YEARS = 30
-PLOT_YEARS = 5
+# Number of years shown in diagnostic plot zooms; does not change model runs.
+PLOT_YEARS = 8
+# Number of transient years executed and compared by the objective test.
+TRANSIENT_YEARS = 8
+# Number of scenario years executed and compared by the objective test.
+SCENARIO_YEARS = 8
 
 
 class ObjectiveMismatch(AssertionError):
@@ -64,18 +78,43 @@ def _monthly_to_daily(monthly_values):
 def _monthly_years_to_daily(monthly_values):
   """Resample consecutive monthly years to consecutive daily years.
 
-  For example, two years of monthly values have this shape and flow:
+  Each year is interpolated from its January--December values to the
+  following January. This keeps the interpolation continuous at year
+  boundaries instead of wrapping December back to the same year's January.
 
-  ``(24,) -> reshape(-1, 12) -> (2, 12)``
+  For example, two output years require three years of monthly values and
+  have this shape and flow:
 
-  Each row is independently converted from ``(12,)`` to ``(365,)`` by
-  ``_monthly_to_daily``. Concatenating the two rows then produces
-  ``(365,) + (365,) -> (730,)``. No monthly climatology or averaging occurs.
+  ``(36,) -> reshape(-1, 12) -> (3, 12) -> first 2 years``
+
+  Each row is interpolated across month-start positions from ``(12,)`` plus
+  the following January, producing ``(365,)``. Concatenating the two rows
+  then produces ``(365,) + (365,) -> (730,)``. No monthly climatology or
+  averaging occurs.
   """
-  return np.concatenate([
-      _monthly_to_daily(year_values)
-      for year_values in np.asarray(monthly_values).reshape(-1, 12)
-  ])
+  monthly_values = np.asarray(monthly_values, dtype=float).reshape(-1)
+  if monthly_values.size % 12 != 0 or monthly_values.size < 24:
+    raise ValueError(
+        "monthly_values must contain at least two complete years"
+    )
+
+  month_starts = np.array(
+      [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365],
+      dtype=float,
+  )
+  daily_positions = np.arange(365, dtype=float)
+  years = monthly_values.reshape(-1, 12)
+  daily_years = []
+  for year_index in range(len(years) - 1):
+    year_values = years[year_index]
+    next_january = years[year_index + 1, 0]
+    interpolation_values = np.concatenate(
+        (year_values, np.asarray([next_january]))
+    )
+    daily_years.append(
+        np.interp(daily_positions, month_starts, interpolation_values)
+    )
+  return np.concatenate(daily_years)
 
 
 def _historic_climate_file(input_directory):
@@ -179,6 +218,73 @@ def _run_spinup(run_directory):
       "output_nc_sp",
       restart_from=equilibrium_output / "restart-eq.nc",
   ) / "DRIVINGTAIR_daily_sp.nc"
+
+
+def _run_transient(run_directory):
+  equilibrium_output = _run_stage(
+      run_directory,
+      run_directory / "transient-equilibrium",
+      ["-p", "1", "-e", "1", "-s", "0", "-t", "0", "-n", "0"],
+      "output_nc_eq",
+  )
+  spinup_output = _run_stage(
+      run_directory,
+      run_directory / "transient-spinup",
+      ["-p", "0", "-e", "0", "-s", "1", "-t", "0", "-n", "0"],
+      "output_nc_sp",
+      restart_from=equilibrium_output / "restart-eq.nc",
+  )
+  return _run_stage(
+      run_directory,
+      run_directory / "output_transient",
+      ["-p", "0", "-e", "0", "-s", "0", "-t", str(TRANSIENT_YEARS),
+       "-n", "0"],
+      "output_nc_tr",
+      restart_from=spinup_output / "restart-sp.nc",
+  ) / "DRIVINGTAIR_daily_tr.nc"
+
+
+def _run_scenario(run_directory):
+  equilibrium_output = _run_stage(
+      run_directory,
+      run_directory / "scenario-equilibrium",
+      ["-p", "1", "-e", "1", "-s", "0", "-t", "0", "-n", "0"],
+      "output_nc_eq",
+  )
+  spinup_output = _run_stage(
+      run_directory,
+      run_directory / "scenario-spinup",
+      ["-p", "0", "-e", "0", "-s", "1", "-t", "0", "-n", "0"],
+      "output_nc_sp",
+      restart_from=equilibrium_output / "restart-eq.nc",
+  )
+  transient_output = _run_stage(
+      run_directory,
+      run_directory / "scenario-transient",
+      ["-p", "0", "-e", "0", "-s", "0", "-t", "1", "-n", "0"],
+      "output_nc_tr",
+      restart_from=spinup_output / "restart-sp.nc",
+  )
+  return _run_stage(
+      run_directory,
+      run_directory / "output_scenario",
+      ["-p", "0", "-e", "0", "-s", "0", "-t", "0",
+       "-n", str(SCENARIO_YEARS)],
+      "output_nc_sc",
+      restart_from=transient_output / "restart-tr.nc",
+  ) / "DRIVINGTAIR_daily_sc.nc"
+
+
+def _projected_climate_file(run_directory):
+  config_file = run_directory / "config" / "config.js"
+  with config_file.open(encoding="utf-8") as handle:
+    config = json.load(handle)
+  input_file = pathlib.Path(config["IO"]["proj_climate_file"])
+  if not input_file.is_file():
+    raise AssertionError("Projected climate file does not exist: {}".format(
+        input_file
+    ))
+  return input_file
 
 
 def _write_diagnostic_plot(
@@ -411,7 +517,9 @@ def test_spinup_driving_tair_recycles_first_30_input_years(
     input_values = dataset["tair"].isel(x=PIXEL_X, y=PIXEL_Y).values
 
   first_30_years = input_values[: BASELINE_YEARS * 12]
-  expected_values = _monthly_years_to_daily(first_30_years)
+  expected_values = _monthly_years_to_daily(
+      input_values[: (BASELINE_YEARS + 1) * 12]
+  )
   output_file = _run_spinup(_setup_run(tmp_path, bundle_input_directory))
 
   assert output_file.exists()
@@ -460,5 +568,106 @@ def test_spinup_driving_tair_recycles_first_30_input_years(
     raise ObjectiveMismatch(
         "Spinup DRIVINGTAIR differs from the independently resampled "
         "first-30-year input cycle; maximum absolute difference is {:.6g}"
+        .format(np.nanmax(difference))
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ObjectiveMismatch,
+    reason="Known Climate::monthly2daily interpolation defect",
+)
+def test_transient_driving_tair_matches_monthly_input(
+    bundle_input_directory, tmp_path
+):
+  """Transient daily air temperature follows the input climate years."""
+  input_file = _historic_climate_file(bundle_input_directory)
+  with xr.open_dataset(input_file) as dataset:
+    input_values = dataset["tair"].isel(x=PIXEL_X, y=PIXEL_Y).values
+
+  transient_input = input_values[: TRANSIENT_YEARS * 12]
+  expected_values = _monthly_years_to_daily(
+      input_values[: (TRANSIENT_YEARS + 1) * 12]
+  )
+  output_file = _run_transient(_setup_run(tmp_path, bundle_input_directory))
+
+  assert output_file.exists()
+  with nc.Dataset(output_file) as dataset:
+    actual_values = np.asarray(
+        dataset.variables["DRIVINGTAIR"][:, PIXEL_Y, PIXEL_X]
+    )
+
+  expected_output = np.resize(expected_values, actual_values.size)
+  plot_directory = os.environ.get("DVMDOSTEM_OBJECTIVE_PLOTS_DIR")
+  if plot_directory:
+    plot_path = pathlib.Path(plot_directory)
+    plot_path.mkdir(parents=True, exist_ok=True)
+    _write_diagnostic_plot(
+        transient_input,
+        actual_values,
+        expected_output,
+        plot_path / "transient-driving-tair.png",
+        stage="transient",
+        plot_years=TRANSIENT_YEARS,
+        use_climatology=False,
+        show_monthly_markers=True,
+    )
+
+  if not np.allclose(actual_values, expected_output, rtol=1e-6, atol=1e-6):
+    difference = np.abs(actual_values - expected_output)
+    raise ObjectiveMismatch(
+        "Transient DRIVINGTAIR differs from the independently resampled "
+        "input climate; maximum absolute difference is {:.6g}"
+        .format(np.nanmax(difference))
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ObjectiveMismatch,
+    reason="Known Climate::monthly2daily interpolation defect",
+)
+def test_scenario_driving_tair_matches_monthly_input(
+    bundle_input_directory, tmp_path
+):
+  """Scenario daily air temperature follows projected input climate years."""
+  run_directory = _setup_run(tmp_path, bundle_input_directory)
+  input_file = _projected_climate_file(run_directory)
+  with xr.open_dataset(input_file) as dataset:
+    input_values = dataset["tair"].isel(x=PIXEL_X, y=PIXEL_Y).values
+
+  scenario_input = input_values[: SCENARIO_YEARS * 12]
+  expected_values = _monthly_years_to_daily(
+      input_values[: (SCENARIO_YEARS + 1) * 12]
+  )
+  output_file = _run_scenario(run_directory)
+
+  assert output_file.exists()
+  with nc.Dataset(output_file) as dataset:
+    actual_values = np.asarray(
+        dataset.variables["DRIVINGTAIR"][:, PIXEL_Y, PIXEL_X]
+    )
+
+  expected_output = np.resize(expected_values, actual_values.size)
+  plot_directory = os.environ.get("DVMDOSTEM_OBJECTIVE_PLOTS_DIR")
+  if plot_directory:
+    plot_path = pathlib.Path(plot_directory)
+    plot_path.mkdir(parents=True, exist_ok=True)
+    _write_diagnostic_plot(
+        scenario_input,
+        actual_values,
+        expected_output,
+        plot_path / "scenario-driving-tair.png",
+        stage="scenario",
+        plot_years=SCENARIO_YEARS,
+        use_climatology=False,
+        show_monthly_markers=True,
+    )
+
+  if not np.allclose(actual_values, expected_output, rtol=1e-6, atol=1e-6):
+    difference = np.abs(actual_values - expected_output)
+    raise ObjectiveMismatch(
+        "Scenario DRIVINGTAIR differs from the independently resampled "
+        "projected climate; maximum absolute difference is {:.6g}"
         .format(np.nanmax(difference))
     )
