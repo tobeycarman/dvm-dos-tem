@@ -27,6 +27,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 import netCDF4 as nc
 import numpy as np
 import pandas as pd
@@ -439,6 +440,43 @@ def _monthly_precipitation_to_daily(monthly_temperature, monthly_precip):
   slots using the Willmott/Qianlai algorithm before applying the rain/snow
   temperature split. This is a direct Python transcription of that
   allocation algorithm; it does not use model output.
+
+
+    for each month:
+
+        get month length
+        convert precipitation from millimeters to inches
+
+        choose event counts based on precipitation amount and temperature:
+            - base events
+            - temperature/rain events
+            - snow events
+
+        assign durations:
+            - snow event duration = 0.635 days
+            - rain event duration = 1.778 days
+            - remaining duration is calculated from the monthly total
+
+        divide the month into evenly spaced event groups
+
+        create an array of event durations:
+            - place the calculated duration at the end of each event group
+            - give the first temperature group any leftover days
+
+        normalize the active event durations so that:
+            sum(daily precipitation) == monthly precipitation
+
+        append the resulting daily precipitation array
+
+    concatenate all 12 monthly arrays
+
+    Important details:
+
+    • It does not decide rain versus snow. That happens afterward in _split_precipitation_by_temperature.
+    • The monthly precipitation total is preserved by distributing it proportionally over the generated event-duration slots.
+    • Months with more precipitation produce more event groups and generally more frequent precipitation events.
+    • The algorithm is a direct transcription of the model’s C++ event-allocation logic, including its thresholds and event ordering.
+
   """
   monthly_temperature = np.asarray(monthly_temperature, dtype=float)
   monthly_precip = np.asarray(monthly_precip, dtype=float)
@@ -580,11 +618,17 @@ def _check_precipitation_output(
 ):
   """Compare one independently expected rain/snow output with the model."""
   output = PRECIPITATION_OUTPUTS[precip_output]
-  actual_values = _read_daily_output_variable(
+  actual_rain = _read_daily_output_variable(
       output_directory,
       stage,
-      output["output"],
-      output["units"],
+      PRECIPITATION_OUTPUTS["rain"]["output"],
+      PRECIPITATION_OUTPUTS["rain"]["units"],
+  )
+  actual_snow = _read_daily_output_variable(
+      output_directory,
+      stage,
+      PRECIPITATION_OUTPUTS["snow"]["output"],
+      PRECIPITATION_OUTPUTS["snow"]["units"],
   )
   with xr.open_dataset(input_file) as dataset:
     _assert_units(dataset, "precip", output["units"])
@@ -592,12 +636,32 @@ def _check_precipitation_output(
         monthly_temperature,
         monthly_precip,
         stage,
-        actual_values.size,
+        actual_rain.size,
+    )
+
+  plot_directory = os.environ.get("DVMDOSTEM_OBJECTIVE_PLOTS_DIR")
+  if plot_directory and precip_output == "rain":
+    plot_path = pathlib.Path(plot_directory)
+    plot_path.mkdir(parents=True, exist_ok=True)
+    _write_precipitation_diagnostic_plot(
+        monthly_temperature,
+        monthly_precip,
+        actual_rain,
+        actual_snow,
+        expected_rain,
+        expected_snow,
+        plot_path / "{}-precipitation-partition.png".format(stage),
+        stage,
+        plot_years=1 if stage == "tr" else PLOT_YEARS,
     )
 
   expected_values = {
       "rain": expected_rain,
       "snow": expected_snow,
+  }[precip_output]
+  actual_values = {
+      "rain": actual_rain,
+      "snow": actual_snow,
   }[precip_output]
   if not np.allclose(actual_values, expected_values, rtol=1e-6, atol=1e-6):
     difference = np.abs(actual_values - expected_values)
@@ -607,6 +671,379 @@ def _check_precipitation_output(
             output["output"], np.nanmax(difference)
         )
     )
+
+
+def _write_precipitation_diagnostic_plot(
+    monthly_temperature,
+    monthly_precip,
+    actual_rain,
+    actual_snow,
+    expected_rain,
+    expected_snow,
+    path,
+    stage,
+    plot_years=PLOT_YEARS,
+):
+  """Write diagnostic plots for daily precipitation and its rain/snow split."""
+  monthly_temperature = np.asarray(monthly_temperature).reshape(-1)
+  monthly_precip = np.asarray(monthly_precip).reshape(-1)
+  expected_temperature = (
+      _monthly_to_daily(monthly_temperature.reshape(-1, 12).mean(axis=0))
+      if stage == "eq"
+      else _monthly_years_to_daily(monthly_temperature)
+  )
+  monthly_input_temperature = monthly_temperature[:monthly_precip.size]
+  monthly_days = np.arange(monthly_precip.size)
+  full_output_days = np.arange(actual_rain.size)
+  plot_months = 24
+  plot_month_lengths = np.resize(MONTH_LENGTHS, plot_months)
+  zoom_days = min(int(plot_month_lengths.sum()), actual_rain.size)
+  output_days = full_output_days[:zoom_days]
+  zoom_actual_rain = actual_rain[:zoom_days]
+  zoom_actual_snow = actual_snow[:zoom_days]
+  zoom_expected_rain = expected_rain[:zoom_days]
+  zoom_expected_snow = expected_snow[:zoom_days]
+  zoom_expected_temperature = expected_temperature[:zoom_days]
+
+  figure, axes = plt.subplots(
+      4,
+      1,
+      figsize=(22, 13),
+      constrained_layout=True,
+      gridspec_kw={"height_ratios": [1, 0.6, 0.6, 1]},
+  )
+  figure.suptitle(
+      "Pixel (x={}, y={}): {} precipitation partition".format(
+          PIXEL_X, PIXEL_Y, stage
+      )
+  )
+  temperature_axis = axes[0].twinx()
+  axes[0].bar(
+      monthly_days,
+      monthly_precip,
+      width=0.8 if stage == "tr" else 1.0,
+      align="center",
+      color="tab:blue",
+      alpha=0.7,
+      label="Input monthly precip",
+  )
+  temperature_axis.plot(
+      monthly_days,
+      monthly_input_temperature,
+      color="tab:orange",
+      linewidth=0.8,
+      label="Input monthly tair",
+  )
+  axes[0].set(
+      title="Monthly precipitation input and air temperature",
+      xlabel="Input month index",
+      ylabel="Precipitation (mm)",
+  )
+  covered_months = min(plot_months, monthly_precip.size)
+  axes[0].axvspan(
+      0,
+      covered_months,
+      color="0.5",
+      alpha=0.15,
+      label="Daily-panel range",
+  )
+  axes[0].text(
+      covered_months / 2.0,
+      0.96,
+      "Daily panels cover first {} months".format(covered_months),
+      transform=axes[0].get_xaxis_transform(),
+      horizontalalignment="center",
+      verticalalignment="top",
+      color="0.25",
+  )
+  temperature_axis.set_ylabel("Temperature (degree C)")
+  axes[0].legend(loc="upper left")
+  temperature_axis.legend(loc="upper right")
+
+  bar_width = 0.8
+  expected_temperature_axis = axes[1].twinx()
+  axes[1].bar(
+      output_days,
+      zoom_expected_rain + zoom_expected_snow,
+      width=bar_width,
+      color="tab:green",
+      alpha=0.65,
+      label="Expected precipitation",
+  )
+  expected_temperature_axis.plot(
+      output_days,
+      zoom_expected_temperature,
+      color="tab:orange",
+      linewidth=1.0,
+      label="Expected daily tair",
+  )
+  expected_temperature_axis.axhline(
+      0.0,
+      color="black",
+      linestyle="--",
+      linewidth=0.7,
+      label="0 degree C",
+  )
+  axes[1].set(
+      title="Expected daily precipitation (first 24 months)",
+      xlabel="Output day index",
+      ylabel="Precipitation (mm)",
+  )
+  expected_temperature_axis.set_ylabel("Temperature (degree C)")
+  axes[1].set_xlim(0, zoom_days)
+  axes[1].legend()
+
+  actual_temperature_axis = axes[2].twinx()
+  axes[2].bar(
+      output_days,
+      zoom_actual_rain,
+      width=bar_width,
+      color="#003f8f",
+      alpha=0.9,
+      label="DRIVINGRAINFALL",
+  )
+  axes[2].bar(
+      output_days,
+      zoom_actual_snow,
+      width=bar_width,
+      bottom=zoom_actual_rain,
+      color="#6ec5ff",
+      alpha=0.9,
+      label="DRIVINGSNOWFALL",
+  )
+  actual_temperature_axis.plot(
+      output_days,
+      zoom_expected_temperature,
+      color="tab:orange",
+      linewidth=1.0,
+      label="Expected daily tair",
+  )
+  actual_temperature_axis.axhline(
+      0.0,
+      color="black",
+      linestyle="--",
+      linewidth=0.7,
+      label="0 degree C",
+  )
+  axes[2].set(
+      title="Modeled daily rain and snow (first 24 months)",
+      xlabel="Output day index",
+      ylabel="Precipitation (mm)",
+  )
+  actual_temperature_axis.set_ylabel("Temperature (degree C)")
+  axes[2].set_xlim(0, zoom_days)
+  axes[2].legend()
+  month_boundaries = np.cumsum(plot_month_lengths)[:-1]
+  for axis in axes[1:3]:
+    for boundary_day in month_boundaries:
+      axis.axvline(
+          boundary_day,
+          color="0.5",
+          linewidth=0.6,
+          alpha=0.3,
+      )
+
+  precipitation_difference = (
+      zoom_actual_rain
+      + zoom_actual_snow
+      - zoom_expected_rain
+      - zoom_expected_snow
+  )
+  axes[3].bar(
+      output_days,
+      precipitation_difference,
+      width=bar_width,
+      color=np.where(precipitation_difference >= 0.0, "tab:red", "tab:purple"),
+      alpha=0.75,
+      label="Modeled minus expected",
+  )
+  axes[3].set(
+      title="Modeled minus expected daily precipitation (first 24 months)",
+      xlabel="Output day index",
+      ylabel="Difference (mm)",
+  )
+  axes[3].axhline(0.0, color="black", linewidth=0.7)
+  axes[3].set_xlim(0, zoom_days)
+  difference_limit = np.nanmax(np.abs(precipitation_difference))
+  difference_limit = max(difference_limit, 1.0)
+  axes[3].set_ylim(-difference_limit * 1.05, difference_limit * 1.05)
+  axes[3].legend(handles=[
+      Patch(
+          facecolor="tab:red",
+          alpha=0.75,
+          label="Positive difference",
+      ),
+      Patch(
+          facecolor="tab:purple",
+          alpha=0.75,
+          label="Negative difference",
+      ),
+  ])
+  for boundary_day in month_boundaries:
+    axes[3].axvline(
+        boundary_day,
+        color="0.5",
+        linewidth=0.6,
+        alpha=0.3,
+    )
+  _write_daily_by_year_precipitation_heatmap(
+      actual_rain,
+      actual_snow,
+      expected_rain,
+      expected_snow,
+      path.with_name("{}-daily-by-year-heatmap.png".format(path.stem)),
+      stage,
+  )
+  figure.savefig(path)
+  plt.close(figure)
+
+
+def _daily_to_years(daily_values):
+  """Arrange a daily series into rows of 365-day years."""
+  daily_values = np.asarray(daily_values)
+  year_count = int(np.ceil(daily_values.size / 365.0))
+  yearly_values = np.full((year_count, 365), np.nan)
+  for year_index in range(year_count):
+    start = year_index * 365
+    end = min(start + 365, daily_values.size)
+    yearly_values[year_index, :end - start] = daily_values[start:end]
+  return yearly_values
+
+
+def _write_daily_by_year_precipitation_heatmap(
+    actual_rain,
+    actual_snow,
+    expected_rain,
+    expected_snow,
+    path,
+    stage,
+):
+  """Write daily precipitation heatmaps with years as columns."""
+  expected_daily = np.asarray(expected_rain) + np.asarray(expected_snow)
+  actual_rain = np.asarray(actual_rain)
+  actual_snow = np.asarray(actual_snow)
+  actual_daily = actual_rain + actual_snow
+  expected_yearly = _daily_to_years(expected_daily)
+  actual_rain_yearly = _daily_to_years(actual_rain)
+  actual_snow_yearly = _daily_to_years(actual_snow)
+  actual_yearly = _daily_to_years(actual_daily)
+  difference_yearly = actual_yearly - expected_yearly
+  maximum_precipitation = np.nanmax(
+      np.vstack([
+          expected_yearly,
+          actual_rain_yearly,
+          actual_snow_yearly,
+          actual_yearly,
+      ])
+  )
+  difference_limit = np.nanmax(np.abs(difference_yearly))
+  month_boundaries = np.cumsum(MONTH_LENGTHS)[:-1]
+  year_count = expected_yearly.shape[0]
+
+  figure, axes = plt.subplots(
+      1,
+      5,
+      figsize=(30, 10),
+      sharey=True,
+      constrained_layout=True,
+      gridspec_kw={"width_ratios": [1, 0.5, 0.5, 1, 1]},
+  )
+  figure.suptitle(
+      "Pixel (x={}, y={}): {} daily precipitation by year and day".format(
+          PIXEL_X, PIXEL_Y, stage
+      )
+  )
+  precipitation_limit = (
+      maximum_precipitation if maximum_precipitation > 0.0 else 1.0
+  )
+  heatmap_definitions = [
+      (
+          expected_yearly,
+          "Expected total",
+          "YlGnBu",
+          0.0,
+          precipitation_limit,
+          "Precipitation (mm)",
+      ),
+      (
+          actual_rain_yearly,
+          "Modeled rain",
+          "Blues",
+          0.0,
+          precipitation_limit,
+          "Rain (mm)",
+      ),
+      (
+          actual_snow_yearly,
+          "Modeled snow",
+          "Purples",
+          0.0,
+          precipitation_limit,
+          "Snow (mm)",
+      ),
+      (
+          actual_yearly,
+          "Modeled total",
+          "YlGnBu",
+          0.0,
+          precipitation_limit,
+          "Precipitation (mm)",
+      ),
+      (
+          difference_yearly,
+          "Modeled minus expected",
+          "RdBu_r",
+          -difference_limit if difference_limit > 0.0 else -1.0,
+          difference_limit if difference_limit > 0.0 else 1.0,
+          "Difference (mm)",
+      ),
+  ]
+  for axis, (
+      values,
+      title,
+      color_map,
+      minimum,
+      maximum,
+      colorbar_label,
+  ) in zip(axes, heatmap_definitions):
+    image = axis.imshow(
+        values.T,
+        aspect="auto",
+        interpolation="nearest",
+        origin="upper",
+        cmap=color_map,
+        vmin=minimum,
+        vmax=maximum,
+    )
+    axis.set_title(title)
+    figure.colorbar(
+        image,
+        ax=axis,
+        label=colorbar_label,
+        pad=0.01,
+    )
+
+  for axis in axes:
+    axis.set(
+        ylabel="Day of year",
+        yticks=np.arange(0, 366, 30),
+        yticklabels=np.arange(0, 366, 30),
+        xlim=(-0.5, year_count - 0.5),
+        xticks=np.arange(year_count),
+        xticklabels=np.arange(1, year_count + 1),
+    )
+    for boundary_day in month_boundaries:
+      axis.axhline(
+          boundary_day - 0.5,
+          color="0.5",
+          linestyle="--",
+          linewidth=0.5,
+          alpha=0.5,
+      )
+  for axis in axes:
+    axis.set_xlabel("Year index")
+  figure.savefig(path)
+  plt.close(figure)
 
 
 def _write_diagnostic_plot(
