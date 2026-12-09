@@ -99,6 +99,11 @@ def _monthly_to_daily(monthly_values):
   adds the following January to close the annual cycle, and linearly
   interpolates onto the 365 daily timestamps. This deliberately does not call
   the model's ``Climate::monthly2daily`` implementation.
+
+  This resampling logic was originally transcribed from the C++ climate
+  processing code and has since been amended to correct the Python oracle's
+  daily indexing. The corresponding C++ indexing has not yet been corrected,
+  so an objective mismatch may expose that existing model-code defect.
   """
   monthly_values = np.asarray(monthly_values, dtype=float)
   if monthly_values.shape != (12,):
@@ -438,8 +443,10 @@ def _monthly_precipitation_to_daily(monthly_temperature, monthly_precip):
 
   The model allocates each monthly precipitation total to event-duration
   slots using the Willmott/Qianlai algorithm before applying the rain/snow
-  temperature split. This is a direct Python transcription of that
-  allocation algorithm; it does not use model output.
+  temperature split. This was originally transcribed from the C++
+  implementation, but the Python version has been amended to use correct
+  zero-based daily indexing. The C++ implementation is expected to retain the
+  corresponding one-based indexing defect until it is fixed separately.
 
 
     for each month:
@@ -531,34 +538,50 @@ def _monthly_precipitation_to_daily(monthly_temperature, monthly_precip):
     total_events = int(base_events + temperature_events)
     events_per_group = days // total_events
     extra_events = days - total_events * events_per_group
-    rain_durations = np.zeros(days + 1)
+    daily_durations = np.zeros(days)
     event_index = 0
     for group_index in range(1, total_events + 1):
       if group_index <= int(base_events):
         event_count = events_per_group
         for event_index_in_group in range(1, event_count + 1):
-          event_index += 1
           if event_index_in_group == event_count:
-            rain_durations[event_index] = remainder_duration
+            daily_durations[event_index] = remainder_duration
+          event_index += 1
 
       if group_index <= int(temperature_events):
         event_count = events_per_group
         if group_index == 1:
           event_count += extra_events
         for event_index_in_group in range(1, event_count + 1):
-          event_index += 1
           if event_index_in_group == event_count:
-            rain_durations[event_index] = rain_duration / event_rate
+            daily_durations[event_index] = rain_duration / event_rate
+          event_index += 1
 
-    active_duration = rain_durations[1:].sum()
+    active_duration = daily_durations.sum()
     if active_duration > 0.0:
       daily_precipitation.append(
-          rain_durations[1:] * (precipitation / active_duration)
+          daily_durations * (precipitation / active_duration)
       )
     else:
       daily_precipitation.append(np.zeros(days))
 
   return np.concatenate(daily_precipitation)
+
+
+def test_monthly_precipitation_to_daily_uses_zero_based_365_day_events():
+  """Precipitation events occupy valid days in a no-leap 365-day year."""
+  monthly_temperature = np.zeros(12)
+  monthly_precip = np.zeros(12)
+  monthly_precip[0] = 10.0
+
+  daily_precipitation = _monthly_precipitation_to_daily(
+      monthly_temperature, monthly_precip
+  )
+
+  assert daily_precipitation.size == 365
+  assert np.flatnonzero(daily_precipitation[:31]).tolist() == [30]
+  assert np.isclose(daily_precipitation[:31].sum(), 10.0)
+  assert np.all(daily_precipitation[31:] == 0.0)
 
 
 def _split_precipitation_by_temperature(daily_temperature, daily_precip):
