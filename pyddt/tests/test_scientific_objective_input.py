@@ -18,7 +18,6 @@ Set ``DVMDOSTEM_OBJECTIVE_PLOTS_DIR`` to write diagnostic plots without changing
 the pass/fail behavior.
 """
 
-import json
 import os
 import pathlib
 import subprocess
@@ -36,6 +35,7 @@ import xarray as xr
 from cfunits import Units
 
 from pyddt.util import outspec
+import pyddt.util.config as config_util
 import pyddt.util.runmask
 import pyddt.util.setup_working_directory as swd
 from pyddt.util.test_data import ensure_bundle
@@ -226,13 +226,15 @@ def _run_stage(
     run_directory, output_directory, arguments, output_flag, restart_from=""
 ):
   config_file = run_directory / "config" / "config.js"
-  with config_file.open(encoding="utf-8") as handle:
-    config = json.load(handle)
-  config["IO"]["output_dir"] = str(output_directory)
-  config["IO"]["restart_from"] = str(restart_from)
-  config["IO"][output_flag] = 1
-  with config_file.open("w", encoding="utf-8") as handle:
-    json.dump(config, handle, indent=2)
+  config_util.set_config_value(
+      config_file, "IO.output_dir", str(output_directory), verbose=False
+  )
+  config_util.set_config_value(
+      config_file, "IO.restart_from", str(restart_from), verbose=False
+  )
+  config_util.set_config_value(
+      config_file, "IO.{}".format(output_flag), 1, verbose=False
+  )
 
   result = subprocess.run(
       [
@@ -363,8 +365,7 @@ def _read_daily_output_variable(
 
 def _projected_climate_file(run_directory):
   config_file = run_directory / "config" / "config.js"
-  with config_file.open(encoding="utf-8") as handle:
-    config = json.load(handle)
+  config = config_util.load_config(config_file)
   input_file = pathlib.Path(config["IO"]["proj_climate_file"])
   if not input_file.is_file():
     raise AssertionError("Projected climate file does not exist: {}".format(
