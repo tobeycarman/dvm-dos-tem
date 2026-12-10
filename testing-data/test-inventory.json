@@ -137,6 +137,24 @@
       "size": "medium"
     },
     {
+      "id": "make-calendar-googletest",
+      "kind": "target",
+      "target": "make-calendar-googletest",
+      "suites": ["objective"],
+      "category": "scientific-objective",
+      "scope": "unit",
+      "size": "medium"
+    },
+    {
+      "id": "scons-calendar-googletest",
+      "kind": "target",
+      "target": "scons-calendar-googletest",
+      "suites": ["objective"],
+      "category": "scientific-objective",
+      "scope": "unit",
+      "size": "medium"
+    },
+    {
       "id": "make-googletest",
       "kind": "target",
       "target": "make-googletest",

@@ -135,7 +135,7 @@ GIT_SHA ?= $(shell git describe --abbrev=6 --dirty --always --tags)
 
 
 TEMOBJ = obj/TEM.o
-TESTOBJS = obj/TestMain.o obj/TEMUtilityFunctions.o obj/TEMLogger.o
+TESTOBJS = obj/TestMain.o obj/CalendarTest.o obj/TEMUtilityFunctions.o obj/TEMLogger.o
 TEST_CFLAGS = $(filter-out -std=c++11,$(CFLAGS)) -std=c++14
 TEST_INCLUDES = $(INCLUDES) -Iinclude
 
@@ -148,6 +148,9 @@ $(TEST_APPNAME): $(TESTOBJS)
 	$(CC) -o $(TEST_APPNAME) $(TESTOBJS) $(LIBDIR) $(LIBS) -lgtest
 
 obj/TestMain.o: tests/cpp/TestMain.cpp
+	$(CC) $(TEST_CFLAGS) $(TEST_INCLUDES) $< -o $@
+
+obj/CalendarTest.o: tests/cpp/CalendarTest.cpp include/TEMUtilityFunctions.h
 	$(CC) $(TEST_CFLAGS) $(TEST_INCLUDES) $< -o $@
 
 obj/TEMUtilityFunctions.o: src/TEMUtilityFunctions.cpp

@@ -136,11 +136,23 @@ for target in "${targets[@]}"; do
   case $target in
     make-googletest)
       docker compose exec -T --workdir /work dvmdostem-dev make test
-      docker compose exec -T --workdir /work dvmdostem-dev ./dvmdostem-tests
+      docker compose exec -T --workdir /work dvmdostem-dev \
+        ./dvmdostem-tests --gtest_filter=ParameterFileParserTest.*
       ;;
     scons-googletest)
       docker compose exec -T --workdir /work dvmdostem-dev scons test
-      docker compose exec -T --workdir /work dvmdostem-dev ./dvmdostem-tests
+      docker compose exec -T --workdir /work dvmdostem-dev \
+        ./dvmdostem-tests --gtest_filter=ParameterFileParserTest.*
+      ;;
+    make-calendar-googletest)
+      docker compose exec -T --workdir /work dvmdostem-dev make test
+      docker compose exec -T --workdir /work dvmdostem-dev \
+        ./dvmdostem-tests '--gtest_filter=*Calendar*'
+      ;;
+    scons-calendar-googletest)
+      docker compose exec -T --workdir /work dvmdostem-dev scons test
+      docker compose exec -T --workdir /work dvmdostem-dev \
+        ./dvmdostem-tests '--gtest_filter=*Calendar*'
       ;;
     *)
       echo "Unknown test target: $target" >&2
