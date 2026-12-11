@@ -16,16 +16,12 @@ on:
         type: string
 
 jobs:
-  smoke-test:
-    uses: ./.github/workflows/smoke_test.yml
-    secrets: inherit
-
-  mechanical:
-    uses: ./.github/workflows/mechanical.yml
+  tests:
+    uses: ./.github/workflows/test.yml
     secrets: inherit
 
   publish-release:
-    needs: [smoke-test, mechanical]
+    needs: tests
     runs-on: ubuntu-22.04
     permissions:
       contents: write

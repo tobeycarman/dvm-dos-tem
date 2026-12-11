@@ -114,14 +114,22 @@ with `./docker-build-wrapper.sh dev`, configure `.env` as described above, and
 start the service with `docker compose up -d dvmdostem-dev`. The command currently
 validates the supported pytest configuration behavior and builds and runs the
 GoogleTest runner through Make and SCons. It does not evaluate scientific model
-outputs. The separate `./scripts/test.sh integration --size medium` command
-exercises the operational stage/restart workflow. Use
+outputs.
+
+The other supported suites are:
+
+    $ ./scripts/test.sh integration --size medium
+    $ ./scripts/test.sh objective --size slow
+
+The integration suite exercises operational model workflows. The objective
+suite evaluates approved numerical expectations. Use
 `./scripts/test.sh list mechanical --size fast` to inspect a selection before
 running it.
 
-CI also builds the Docker image, compiles the `dvmdostem` binary, and executes a
-short model run using the demo data. For more information about testing and CI,
-see the [Testing chapter](https://uaf-arctic-eco-modeling.github.io/dvm-dos-tem/testing.html)
+CI builds the Docker image and compiles the `dvmdostem` binary once, then runs
+the Mechanical, Integration, and Scientific-objective jobs using the shared
+harness. For more information about testing and CI, see the
+[Testing chapter](https://uaf-arctic-eco-modeling.github.io/dvm-dos-tem/testing.html)
 and [Testing and Deployment](https://uaf-arctic-eco-modeling.github.io/dvm-dos-tem/software_development_info.html#testing-and-deployment)
 in the User Guide.
 
