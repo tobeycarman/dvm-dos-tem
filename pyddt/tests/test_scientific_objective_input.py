@@ -223,14 +223,11 @@ def _setup_run(tmp_path, bundle_input_directory):
 
 
 def _run_stage(
-    run_directory, output_directory, arguments, output_flag, restart_from=""
+    run_directory, output_directory, arguments, output_flag
 ):
   config_file = run_directory / "config" / "config.js"
   config_util.set_config_value(
       config_file, "IO.output_dir", str(output_directory), verbose=False
-  )
-  config_util.set_config_value(
-      config_file, "IO.restart_from", str(restart_from), verbose=False
   )
   config_util.set_config_value(
       config_file, "IO.{}".format(output_flag), 1, verbose=False
@@ -262,73 +259,31 @@ def _run_equilibrium(run_directory):
 
 
 def _run_spinup(run_directory):
-  equilibrium_output = _run_stage(
-      run_directory,
-      run_directory / "spinup-equilibrium",
-      ["-p", "1", "-e", "1", "-s", "0", "-t", "0", "-n", "0"],
-      "output_nc_eq",
-  )
   return _run_stage(
       run_directory,
       run_directory / "output_spinup",
-      ["-p", "0", "-e", "0", "-s", "70", "-t", "0", "-n", "0"],
+      ["-p", "2", "-e", "2", "-s", "70", "-t", "0", "-n", "0"],
       "output_nc_sp",
-      restart_from=equilibrium_output / "restart-eq.nc",
   )
 
 
 def _run_transient(run_directory):
-  equilibrium_output = _run_stage(
-      run_directory,
-      run_directory / "transient-equilibrium",
-      ["-p", "1", "-e", "1", "-s", "0", "-t", "0", "-n", "0"],
-      "output_nc_eq",
-  )
-  spinup_output = _run_stage(
-      run_directory,
-      run_directory / "transient-spinup",
-      ["-p", "0", "-e", "0", "-s", "1", "-t", "0", "-n", "0"],
-      "output_nc_sp",
-      restart_from=equilibrium_output / "restart-eq.nc",
-  )
   return _run_stage(
       run_directory,
       run_directory / "output_transient",
-      ["-p", "0", "-e", "0", "-s", "0", "-t", str(TRANSIENT_YEARS),
+      ["-p", "2", "-e", "2", "-s", "2", "-t", str(TRANSIENT_YEARS),
        "-n", "0"],
       "output_nc_tr",
-      restart_from=spinup_output / "restart-sp.nc",
   )
 
 
 def _run_scenario(run_directory):
-  equilibrium_output = _run_stage(
-      run_directory,
-      run_directory / "scenario-equilibrium",
-      ["-p", "1", "-e", "1", "-s", "0", "-t", "0", "-n", "0"],
-      "output_nc_eq",
-  )
-  spinup_output = _run_stage(
-      run_directory,
-      run_directory / "scenario-spinup",
-      ["-p", "0", "-e", "0", "-s", "1", "-t", "0", "-n", "0"],
-      "output_nc_sp",
-      restart_from=equilibrium_output / "restart-eq.nc",
-  )
-  transient_output = _run_stage(
-      run_directory,
-      run_directory / "scenario-transient",
-      ["-p", "0", "-e", "0", "-s", "0", "-t", "1", "-n", "0"],
-      "output_nc_tr",
-      restart_from=spinup_output / "restart-sp.nc",
-  )
   return _run_stage(
       run_directory,
       run_directory / "output_scenario",
-      ["-p", "0", "-e", "0", "-s", "0", "-t", "0",
+      ["-p", "2", "-e", "2", "-s", "2", "-t", "2",
        "-n", str(SCENARIO_YEARS)],
       "output_nc_sc",
-      restart_from=transient_output / "restart-tr.nc",
   )
 
 
