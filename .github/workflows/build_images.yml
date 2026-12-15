@@ -10,6 +10,10 @@ on:
         description: 'Image target to build or ensure (dev, autocal, etc.)'
         type: string
         default: 'dev'
+      ref:
+        description: 'Git ref to test; defaults to the caller ref'
+        type: string
+        default: ''
     outputs:
       deps_tag:
         description: 'Content-hashed tag of the ensured image'
@@ -21,6 +25,10 @@ on:
         description: 'Image target to build or ensure'
         type: string
         default: 'dev'
+      ref:
+        description: 'Git ref to test; defaults to the selected ref'
+        type: string
+        default: ''
 
   push:
     branches: [ develop, master, test-gh-actions ]
@@ -46,6 +54,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: source
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Fetch tags for git describe
         run: git fetch --prune --unshallow

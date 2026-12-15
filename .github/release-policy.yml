@@ -1,0 +1,27 @@
+# Policy consumed by scripts/ci/prepare-release.sh.
+cadence:
+  months: [1, 3, 5, 7, 9, 11]
+  weekday: Monday
+  week: first
+
+minimum_merged_prs: 5
+default_bump: patch
+production_branch: master
+integration_branch: develop
+release_branch_prefix: release/
+
+release_note_labels:
+  Added: Added
+  Changed: Changed
+  Fixed: Fixed
+  Removed: Removed
+  Scientific: Scientific
+  Documentation: Documentation
+  Maintenance: Maintenance
+
+required_suites:
+  - Mechanical
+  - Integration
+  - Scientific-objective
+
+allow_manual_override: true

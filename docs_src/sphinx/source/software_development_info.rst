@@ -202,8 +202,52 @@ its own directory. To publish outputs, the contents are copied to the ``docs/``
 directory in the root of the repo and then pushed to the ``gh-pages`` branch of
 the upstream repo. Pushing to the ``gh-pages`` branch leverages the free
 publishing available from Github and is a simple way to make the documentation
-publicly available. See the ``publish_github_pages.sh`` for more details.
-Automated publishing (e.g. for each release) is still a work in progress. 
+publicly available. The release workflow publishes the tagged Sphinx output automatically. The
+legacy ``publish_github_pages.sh`` script remains available for local
+preview/debugging, but it is not used by CI.
+
+
+Release automation
+------------------
+
+Releases are prepared from ``develop`` and published on ``master``. The
+scheduled preparation workflow runs on the first Monday of every other month
+(January, March, May, July, September, and November). It creates no release
+unless at least five pull requests have merged into ``develop`` since the
+previous release. Maintainers can run it manually with a version override and
+the threshold override when a release is needed sooner.
+
+Preparation creates or updates a branch named
+``release/vMAJOR.MINOR.PATCH`` and opens one pull request into ``master``. The
+pull request contains ``.github/release-manifest.yml``, generated release
+notes, and synchronized version metadata in ``conf.py`` and ``CITATION.cff``.
+Every included pull request must have one of the controlled ``Added``, ``Changed``,
+``Fixed``, ``Removed``, ``Scientific``, ``Documentation``, or ``Maintenance``
+labels. Reviewers, including the scientific owners when model outputs are
+intentionally changed, edit and approve the release pull request as needed.
+
+After the release pull request merges, ``.github/workflows/release.yml``:
+
+ * validates the manifest and creates an annotated immutable
+   ``vMAJOR.MINOR.PATCH`` tag;
+ * runs the Mechanical, Integration, and Scientific-objective suites against
+   that exact tag;
+ * publishes versioned binary and Docker artifacts, release notes, and the
+   ``latest`` Docker aliases;
+ * publishes the tagged Sphinx documentation to the ``gh-pages`` branch; and
+ * opens a synchronization pull request from ``master`` back into ``develop``.
+
+Versioned tags and artifacts are never overwritten. A retry may complete
+missing assets for the same commit, but a conflicting tag or artifact fails.
+Corrections are released as a new patch version rather than moving a tag.
+Scientific-subjective comparisons remain a human review step and should be
+attached to the release pull request when intentional output changes are
+included.
+
+The policy is kept in ``.github/release-policy.yml``. The manifest is the
+reviewed release input; the finalization workflow is the only workflow that
+creates tags or publishes release artifacts. Documentation rendering itself
+does not execute model runs.
 
 Currently the Sphinx documentation is designed to be published to Github
 Pagesand the Doxygen documentation is only intended for local use.

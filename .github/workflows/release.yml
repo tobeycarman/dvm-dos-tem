@@ -1,128 +1,236 @@
-# Workflow triggered on GitHub release publication (or manual dispatch).
-# Runs test suites, builds and tags Docker images with the release version,
-# compiles the dvmdostem binary, packages it, and uploads the binary and
-# checksum to the GitHub Release.
+# Finalize a reviewed release PR.
+#
+# The workflow creates an annotated immutable tag, validates the exact tag
+# through the reusable Mechanical, Integration, and Scientific-objective
+# suites, then publishes the binary, Docker images, release notes, and docs.
+# A retry is safe: an existing tag must point at the same commit, and existing
+# release assets are left untouched.
 
-name: Release
+name: Finalize release
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [master]
+    paths:
+      - '.github/release-manifest.yml'
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: 'Release tag name (e.g. v0.8.5)'
+      version:
+        description: 'Optional manifest version to recover'
         required: false
         type: string
 
+permissions:
+  contents: write
+  packages: write
+  pull-requests: write
+
+concurrency:
+  group: release-finalization
+  cancel-in-progress: false
+
 jobs:
+  tag:
+    name: Validate manifest and create tag
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.finalize.outputs.tag }}
+    steps:
+      - name: Checkout merged master commit
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Finalize release tag
+        id: finalize
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            test "$(sed -n 's/^version: *//p' .github/release-manifest.yml)" = "${{ inputs.version }}"
+          fi
+          bash scripts/ci/finalize-release.sh
+
   tests:
+    name: Exact-tag release gates
+    needs: tag
     uses: ./.github/workflows/test.yml
+    with:
+      ref: ${{ needs.tag.outputs.tag }}
     secrets: inherit
 
-  publish-release:
-    needs: tests
+  publish:
+    name: Publish release artifacts
+    needs: [tag, tests]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
       packages: write
-
     steps:
-      - name: Make workspace dirs
+      - name: Make workspace directories
         run: |
-          mkdir -p source
-          mkdir -p input-catalog
-          mkdir -p workflows
+          mkdir -p source input-catalog workflows
 
-      - name: Checkout
+      - name: Checkout exact release tag
         uses: actions/checkout@v7
         with:
           path: source
+          ref: ${{ needs.tag.outputs.tag }}
+          fetch-depth: 0
 
-      - name: Fetch tags for git describe
-        run: git fetch --prune --unshallow
-        working-directory: source
+      - name: Download compiled binary
+        uses: actions/download-artifact@v4
+        with:
+          name: dvmdostem-binary
+          path: source
 
-      - name: Determine release tag
-        id: release-tag
-        working-directory: source
+      - name: Set release environment
         run: |
-          TAG="${{ github.event.release.tag_name || inputs.tag_name }}"
-          if [ -z "$TAG" ]; then
-            TAG="$(git describe --tags --abbrev=0 2>/dev/null || git describe --tags)"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          echo "Release tag determined as: ${TAG}"
+          echo "RELEASE_TAG=${{ needs.tag.outputs.tag }}" >> "$GITHUB_ENV"
+          echo "V_TAG=${{ needs.tag.outputs.tag }}" >> "$GITHUB_ENV"
+          echo "DDT_INPUT_CATALOG=$GITHUB_WORKSPACE/input-catalog" >> "$GITHUB_ENV"
+          echo "DDT_WORKFLOWS=$GITHUB_WORKSPACE/workflows" >> "$GITHUB_ENV"
 
-      - name: Load dev image
-        env:
-          V_TAG: ${{ steps.release-tag.outputs.tag }}
+      - name: Load release Docker image
         uses: ./source/.github/actions/ensure-dev-image
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build binary in container
-        working-directory: source
-        env:
-          V_TAG: ${{ steps.release-tag.outputs.tag }}
-          DDT_INPUT_CATALOG: ${{ github.workspace }}/input-catalog
-          DDT_WORKFLOWS: ${{ github.workspace }}/workflows
-        run: |
-          # Compile binary inside container
-          docker compose up -d dvmdostem-dev
-          docker compose exec dvmdostem-dev make
-          docker compose stop dvmdostem-dev
 
       - name: Package compiled binary
         working-directory: source
         run: |
           chmod +x dvmdostem
-          ARCHIVE_NAME="dvmdostem-${RELEASE_TAG}-linux-x86_64.tar.gz"
-          tar -czf "${ARCHIVE_NAME}" dvmdostem
-          sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
-          echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+          archive="dvmdostem-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          tar -czf "$archive" dvmdostem
+          sha256sum "$archive" > "$archive.sha256"
+          echo "ARCHIVE_NAME=$archive" >> "$GITHUB_ENV"
 
-      - name: Tag and push release Docker images to GHCR
+      - name: Publish Docker images
         working-directory: source
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          REGISTRY="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          registry="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "dvmdostem-dev:${RELEASE_TAG}" "$registry/dvmdostem-dev:${RELEASE_TAG}"
+          docker tag "dvmdostem-dev:${RELEASE_TAG}" "$registry/dvmdostem-dev:latest"
+          docker push "$registry/dvmdostem-dev:${RELEASE_TAG}"
+          docker push "$registry/dvmdostem-dev:latest"
 
-          # Pull cpp-dev cache if present so it can be tagged as well
-          HOSTUID="$(id -u)"
-          HOSTGID="$(id -g)"
-          DEPS_TAG="deps-$( (cat Dockerfile requirements_general_dev.txt requirements_mapping.txt; echo "${HOSTUID}:${HOSTGID}") | sha256sum | cut -c1-16)"
-          docker pull "${REGISTRY}/cpp-dev:${DEPS_TAG}" || true
-          docker tag "${REGISTRY}/cpp-dev:${DEPS_TAG}" "cpp-dev:${RELEASE_TAG}" || true
-
-          # Tag with release version
-          docker tag "dvmdostem-dev:${RELEASE_TAG}" "${REGISTRY}/dvmdostem-dev:${RELEASE_TAG}"
-          docker tag "cpp-dev:${RELEASE_TAG}" "${REGISTRY}/cpp-dev:${RELEASE_TAG}" || true
-
-          # Tag latest
-          docker tag "dvmdostem-dev:${RELEASE_TAG}" "${REGISTRY}/dvmdostem-dev:latest"
-          docker tag "cpp-dev:${RELEASE_TAG}" "${REGISTRY}/cpp-dev:latest" || true
-
-          # Push release tags
-          docker push "${REGISTRY}/dvmdostem-dev:${RELEASE_TAG}"
-          docker push "${REGISTRY}/cpp-dev:${RELEASE_TAG}" || true
-          docker push "${REGISTRY}/dvmdostem-dev:latest"
-          docker push "${REGISTRY}/cpp-dev:latest" || true
-
-      - name: Upload artifacts to GitHub Release
-        working-directory: source
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            echo "Uploading assets to release ${RELEASE_TAG}..."
-            gh release upload "${RELEASE_TAG}" \
-              "${ARCHIVE_NAME}" \
-              "${ARCHIVE_NAME}.sha256" \
-              --clobber
+          # cpp-dev is an independent dependency image. It is published when
+          # the cache registry contains it, but never blocks the release if
+          # that optional cache image was unavailable.
+          deps_tag="deps-$( (cat Dockerfile requirements_general_dev.txt requirements_mapping.txt; echo "$(id -u):$(id -g)") | sha256sum | cut -c1-16)"
+          if docker pull "$registry/cpp-dev:$deps_tag"; then
+            docker tag "$registry/cpp-dev:$deps_tag" "$registry/cpp-dev:${RELEASE_TAG}"
+            docker tag "$registry/cpp-dev:$deps_tag" "$registry/cpp-dev:latest"
+            docker push "$registry/cpp-dev:${RELEASE_TAG}"
+            docker push "$registry/cpp-dev:latest"
           else
-            echo "Release ${RELEASE_TAG} not yet found on GitHub, skipping asset upload."
+            echo "Optional cpp-dev image was not available; continuing."
+          fi
+
+      - name: Create or complete GitHub Release
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --target "$GITHUB_SHA" \
+              --title "DVMDOSTEM ${RELEASE_TAG}" \
+              --notes-file .github/release-notes.md
+          fi
+          for asset in "$ARCHIVE_NAME" "$ARCHIVE_NAME.sha256"; do
+            if gh release view "$RELEASE_TAG" --json assets \
+                --jq '.assets[].name' | grep -Fxq "$asset"; then
+              echo "Release asset already exists: $asset"
+            else
+              gh release upload "$RELEASE_TAG" "$asset"
+            fi
+          done
+
+  documentation:
+    name: Publish release documentation
+    needs: [tag, tests]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - name: Make workspace directories
+        run: |
+          mkdir -p source input-catalog workflows
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@v7
+        with:
+          path: source
+          ref: ${{ needs.tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Load release Docker image
+        env:
+          V_TAG: ${{ needs.tag.outputs.tag }}
+          DDT_INPUT_CATALOG: ${{ github.workspace }}/input-catalog
+          DDT_WORKFLOWS: ${{ github.workspace }}/workflows
+        uses: ./source/.github/actions/ensure-dev-image
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build documentation
+        working-directory: source
+        env:
+          V_TAG: ${{ needs.tag.outputs.tag }}
+          DDT_INPUT_CATALOG: ${{ github.workspace }}/input-catalog
+          DDT_WORKFLOWS: ${{ github.workspace }}/workflows
+        run: |
+          docker compose up -d dvmdostem-dev
+          docker compose exec -T \
+            --workdir /work/docs_src/sphinx \
+            dvmdostem-dev make clean html
+
+      - name: Publish to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: source/docs_src/sphinx/build/html
+
+  synchronize:
+    name: Open master-to-develop synchronization PR
+    needs: [tag, publish, documentation]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout develop
+        uses: actions/checkout@v7
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Merge master into synchronization branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin master develop
+          branch="automation/sync-master-to-develop-${{ needs.tag.outputs.tag }}"
+          git checkout -B "$branch" origin/develop
+          git merge --no-edit origin/master
+          git push --set-upstream origin "$branch"
+          echo "SYNC_BRANCH=$branch" >> "$GITHUB_ENV"
+
+      - name: Create synchronization PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh pr list --base develop --head "$SYNC_BRANCH" --state open \
+              --json number --jq '.[0].number // empty' | grep -q .; then
+            gh pr create \
+              --base develop \
+              --head "$SYNC_BRANCH" \
+              --title "Synchronize master after ${{ needs.tag.outputs.tag }}" \
+              --body "Synchronize the published release commit back into develop."
           fi
